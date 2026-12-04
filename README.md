@@ -13,7 +13,8 @@ now mixed and MIDI-mappable in software, no cables to run.
   YouTube search, or add existing files, straight into one.
 - **odj-mixer**, which finds every running deck and the sampler on its own
   and mixes them in, plus any sound-card input — a turntable, synth, drum
-  machine or mic — with MIDI-mappable Volume and 3-band EQ.
+  machine or mic — with MIDI-mappable Volume, Trim, 3-band EQ and
+  Filter, and a crossfader.
 
 ### Features
 
@@ -32,7 +33,8 @@ now mixed and MIDI-mappable in software, no cables to run.
 - **Jog and search** — hold to bend the pitch, step by frame or beat while
   paused, and search or super-search through the track.
 - **Mixer with MIDI** — odj-mixer finds every running deck and the
-  sampler on its own, each a channel with Volume and 3-band EQ; add a
+  sampler on its own, each a channel with Volume, Trim, 3-band EQ and a
+  one-knob filter, with a crossfader between the decks; add a
   turntable, synth, drum machine or mic input too, all mappable to MIDI.
 - **Multi-track recorder** — 8 tracks inside odj-mixer, each freely
   assignable to any routed input and toggled Play/Mute/Record; Play
@@ -93,9 +95,17 @@ memory with its own number (pad 1 → memory 1, in track order), straight
 there from wherever the playhead is, the same jump `J`/`K` make. It's set
 up exactly like odj-sampler's (below): `` ` `` opens Settings, `Tab` flips
 from **General** to **MIDI**, `Enter` picks a device, `C` configures it pad
-by pad. Each deck remembers its own device, so two decks can each have their
-own controller without both jumping on one press; learned pad notes are per
-device, shared by every deck.
+by pad. Each deck remembers its own device and its own learned pads, so two
+decks can each have their own controller — or each their own half of one
+two-deck controller — without both jumping on one press.
+
+#### DJ controllers
+
+A DJ controller odj knows needs no setup at all: it's recognized by name,
+and each deck takes its own deck section of it, odj-mixer its channel
+strips and odj-sampler its sampler pads, lights included. Known so far: the
+**Hercules DJControl Inpulse 500**. See [CONTROLLERS.md](CONTROLLERS.md)
+for what each one does in odj, and what isn't supported yet.
 
 odj-sampler works the same way: standalone with a real output, or, if
 odj-mixer is already running when it starts, routed through it instead
@@ -347,15 +357,27 @@ untested and unwritten, waiting on someone who can actually run it on a
 Mac.)
 
 The live screen looks like a real mixer: one channel strip per running
-deck (or the sampler) plus every input that's been added, side by side, each with High,
-Mid and Low and a vertical Volume fader. A hardware input's title is
+deck (or the sampler) plus every input that's been added, side by side, laid
+out as a two-deck controller is: deck 1 against the screen's left edge, deck 2
+against its right edge (decks 3 and 4 next to them on their side), and the
+sampler and inputs centred between them. Each has
+Trim, High, Mid, Low, Φ, the filter (low-pass turned left, high-pass right, off
+in the middle) and a vertical Volume fader. Under them, the crossfader:
+odd-numbered decks on its left, even ones on its right, anything else
+(the sampler, an input) never faded; `[`/`]` move it (`Shift`: ×4) and `\`
+centres it. A MIDI knob with a centre detent leaves EQ, Trim and Filter
+flat at its centre. A hardware input's title is
 cut down to whatever's actually different about it compared to every
 other one currently shown — just "2" among several inputs on the same
 interface, "UMC404HD 192k" if what's different is which interface, and
 so on — so two inputs never read the same just because a long shared
-name pushed the part that differs off the edge. `←`/`→` picks the
-channel and `↑`/`↓` picks which control is active (High, Mid, Low,
-Volume, wrapping top to bottom and back) — that's all either does,
+name pushed the part that differs off the edge. A lone input, with
+nothing to compare it against, is named by its device ("Scarlett 2i2
+USB", or "UMC404HD 192k In 2" on a device with more channels). A DJ
+controller's own input is just "DJ Controller", as long as only one
+controller is plugged in. `←`/`→` picks the
+channel and `↑`/`↓` picks which control is active (Trim, High, Mid,
+Low, Filter, Volume, wrapping top to bottom and back) — that's all either does,
 never changing a value, so they're always safe to tap. `+`/`-` adjusts
 the selected control instead (`Shift`: ×4 steps, a no-op until the
 channel's actually connected). Nothing on the live screen changes a
@@ -378,8 +400,9 @@ its own stable name — not its connection-order port id, which can
 change across a replug), so if exactly one known one is plugged in, it's
 used automatically; if more than one is, the last-used one is
 (`Settings.mixer_midi_last`), or whichever sorts first by name if that
-one isn't among them. Only when every currently plugged-in controller
-is unknown does it fall back to asking (`Esc`/`N` skips it) — picking
+one isn't among them. A DJ controller odj knows (see **DJ controllers**) counts as known
+from the start, its decks' knobs already mapped. Only when every
+currently plugged-in controller is unknown does it fall back to asking (`Esc`/`N` skips it) — picking
 one there makes it known from then on, with an empty map to start.
 If that controller has no mappings at all yet, it then briefly looks for
 decks (and the sampler) already running, then walks you through turning a
@@ -421,10 +444,12 @@ always connected automatically and `Space` can't change that — or
 `✕` for one of those mapped-but-undetected rows, just as
 non-interactive as a deck's for the opposite reason: there's nothing
 there to connect. Each row is 2 lines tall, the 2nd showing its own
-MIDI mapping summary — `MIDI  H:n  M:n  L:n  V:n`, "—" for whichever
-of the 4 isn't mapped — so a mapping can be seen without drilling in
+MIDI mapping summary — `MIDI  T:n  H:n  M:n  L:n  F:n  V:n` (Trim,
+High, Mid, Low, Filter, Volume), "—" for whichever isn't mapped, and the
+MIDI channel up front (`MIDI ch2  T:5  H:4 …`)
+when all its knobs share one — so a mapping can be seen without drilling in
 to check one at a time. `↑`/`↓` picks a row; `Enter`, on any of the
-3 kinds, drills into its own settings — for now just its Volume, Low, Mid and High, each showing
+3 kinds, drills into its own settings — for now just its Volume, Low, Mid, High, Trim and Filter, each showing
 whatever CC it's bound to, or "—" if none. `↑`/`↓` picks one there,
 `Enter` maps (or remaps) a knob to it, `X`/`Delete` clears it, `Esc`
 goes back to the channel list. `Esc`/`` ` `` from there closes
@@ -436,9 +461,13 @@ makes it the main output instead (a no-op on one that isn't currently
 available, shown in red). This is what used to be a mandatory pick
 before the live screen could even start; now it's remembered the same
 way an added input is (`Settings.mixer_output`), restored
-automatically next run — or, the very first time, defaulted to the
-internal speakers (whichever output looks like fixed, onboard audio
-rather than something plugged in) rather than nothing at all — and can
+automatically next run — or, the very first time, or whenever the saved
+one isn't plugged in, the master out of a connected DJ controller with a
+sound card of its own (see **DJ controllers** above), else the internal
+speakers (whichever output looks like fixed, onboard audio rather than
+something plugged in) rather than nothing at all; a saved output stood in
+for like that stays saved, and is used again next run it's plugged in —
+and can
 be changed again any time from here — switching tears down every
 channel's route and lets the same auto-connect that handles a newly
 detected one put them all back on the new output. `Esc`/`` ` `` closes
@@ -461,8 +490,8 @@ down whatever was connected before and loading that controller's own
 saved mappings, or an empty one if it has none), `X`/`Delete` forgets
 its mappings instead — a no-op if it has none to forget, same as
 `Enter` is on one that isn't plugged in. `C` configures the selected
-controller: every possible mapping (each channel's High, Mid, Low and
-Volume) with the knob bound to it or `—`; `Enter` maps the selected one
+controller: every possible mapping (the crossfader, and each channel's
+Trim, High, Mid, Low, Filter and Volume) with the knob bound to it or `—`; `Enter` maps the selected one
 (turn a knob — only on the controller in use, since that's the one being
 listened to), `X` clears it, `Esc` backs out. `Esc`/`` ` `` closes Settings
 back to the live screen here too.
@@ -549,7 +578,7 @@ along their bottom edge, as does the output picker at start.
 | Key | Does |
 | --- | --- |
 | `I / O / P` | Loop in / Loop out / Reloop-Exit (back into whatever loop you're at or just left) |
-| `O while looping` | Loop out adjust: , / . move the out point (Shift: ×10), O to finish |
+| `I / O while looping` | Loop in / out adjust: , / . or the jog wheel move that point (Shift: ×10), I / O again to finish |
 | `R while looping` | Play the loop backwards, R again for forwards |
 | `L` | Auto loop of the loop size / exit the loop |
 | `Shift+P` | Jump to the start of the loop you're in — or, not looping, back to the auto loop (I/O/L), even after visiting another memory |

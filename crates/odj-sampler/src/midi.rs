@@ -13,9 +13,11 @@
 use std::sync::{Arc, Mutex};
 
 use odj_core::memory::{load_settings, save_settings};
+use odj_core::lights::Lights;
+use odj_core::midi_profiles::{self, Light};
 use odj_core::pad_midi::{PadConfig, PadHandler, PadMidi};
 
-use crate::engine::{PADS, Sampler};
+use crate::engine::{PADS, Sampler, Snapshot};
 
 // odj-sampler's pads are exactly the shared controller's pads.
 const _: () = assert!(PADS == odj_core::pad_midi::PADS);
@@ -49,9 +51,46 @@ fn handler(sampler: Arc<Mutex<Sampler>>) -> PadHandler {
 }
 
 /// odj-sampler's pad controller, starting from `config` — not connected
-/// to anything until [`PadMidi::restore`] or Settings does.
+/// to anything until [`PadMidi::restore`] or Settings does. A DJ
+/// controller with a Sampler pad mode (see
+/// `odj_core::midi_profiles::sampler_pads`) has its pads mapped already.
 pub fn pad_midi(sampler: Arc<Mutex<Sampler>>, config: PadConfig) -> PadMidi {
-    PadMidi::new(config, handler(sampler), Box::new(save))
+    PadMidi::new(config, handler(sampler), Box::new(save)).with_built_in(Box::new(midi_profiles::sampler_pads))
+}
+
+/// A DJ controller's lights on the pads it plays (see
+/// `odj_core::midi_profiles::sampler_lights`): lit while a pad plays,
+/// dim while it holds a sample, dark while it's empty.
+pub struct PadLights {
+    device: String,
+    lights: Option<(Lights, Vec<(usize, Light)>)>,
+}
+
+impl PadLights {
+    /// Follows the pads' device, `device`: reopened when it changes.
+    pub fn follow(current: &mut Option<PadLights>, device: Option<&str>) {
+        if current.as_ref().map(|l| l.device.as_str()) == device {
+            return;
+        }
+        *current = None; // dark first, should it be the same controller replugged
+        *current = device.map(|device| {
+            let map = midi_profiles::sampler_lights(device);
+            let lights = (!map.is_empty()).then(|| Lights::open(device)).flatten().map(|l| (l, map));
+            PadLights { device: device.to_string(), lights }
+        });
+    }
+
+    pub fn show(&mut self, snap: &Snapshot) {
+        let Some((lights, map)) = &mut self.lights else { return };
+        for &(pad, light) in map.iter() {
+            let state = snap.pads[pad];
+            if state.loaded {
+                lights.show(light, state.playing);
+            } else {
+                lights.set(light.status, light.number, 0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

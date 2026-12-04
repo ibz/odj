@@ -68,6 +68,52 @@ pub fn builtin_output() -> Option<DeviceKey> {
     Some((card.id().to_string(), Route::Stereo(0, 1)))
 }
 
+/// The main output to use when the saved one can't be (nothing saved,
+/// or it's unplugged): a plugged-in DJ controller's own master out, if
+/// one with a sound card of its own is connected (see
+/// `odj_core::midi_profiles::audio_output`) — plugging one in means
+/// mixing on it — and the internal speakers ([`builtin_output`])
+/// otherwise.
+pub fn fallback_output() -> Option<DeviceKey> {
+    controller_output().or_else(builtin_output)
+}
+
+/// A connected MIDI controller's own sound card's master out, if any.
+fn controller_output() -> Option<DeviceKey> {
+    let cards = audio::output_cards(&audio::host()).ok()?;
+    odj_core::midi::list_ports().into_iter().find_map(|(id, label)| {
+        let (card_name, route) = odj_core::midi_profiles::audio_output(&odj_core::midi::stable_name(&id, &label))?;
+        let needed = match route {
+            Route::Stereo(l, r) => l.max(r) + 1,
+            Route::Mono(c) => c + 1,
+        };
+        let card = cards.iter().find(|c| c.unavailable.is_none() && c.name.contains(card_name) && c.channels >= needed)?;
+        Some((card.id().to_string(), route))
+    })
+}
+
+/// A readable name for a device known only by its id — one that isn't
+/// plugged in, so there's no live label to show: the make and model out
+/// of a PipeWire node name (`alsa_output.usb-BEHRINGER_UMC404HD_192k-00.
+/// HiFi__Line1__sink` → `BEHRINGER UMC404HD 192k`), the card id out of an
+/// ALSA one (`hw:CARD=D500` → `D500`), anything else as it is.
+pub fn short_name(id: &str) -> String {
+    if let Some(card) = id.strip_prefix("hw:CARD=") {
+        return card.split(',').next().unwrap_or(card).to_string();
+    }
+    let Some(rest) = id.strip_prefix("alsa_output.").or_else(|| id.strip_prefix("alsa_input.")) else {
+        return id.to_string();
+    };
+    let rest = ["usb-", "pci-", "platform-"].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
+    let device = rest.split('.').next().unwrap_or(rest);
+    // A USB device's interface number, e.g. "-00".
+    let device = match device.rsplit_once('-') {
+        Some((name, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => name,
+        _ => device,
+    };
+    device.replace('_', " ")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Input,
@@ -281,6 +327,18 @@ mod tests {
         for key in [("hw:CARD=Built-in".to_string(), Route::Stereo(0, 1)), ("alsa_input.usb-Foo".to_string(), Route::Mono(2))] {
             assert_eq!(parse_device_key(&device_key_string(&key)), Some(key));
         }
+    }
+
+    #[test]
+    fn short_name_reads_make_and_model_out_of_a_device_id() {
+        assert_eq!(short_name("alsa_output.usb-BEHRINGER_UMC404HD_192k-00.HiFi__Line1__sink"), "BEHRINGER UMC404HD 192k");
+        assert_eq!(
+            short_name("alsa_output.usb-Guillemot_Corporation_DJControl_Inpulse_500-00.analog-surround-40"),
+            "Guillemot Corporation DJControl Inpulse 500"
+        );
+        assert_eq!(short_name("alsa_input.pci-0000_00_1f.3.analog-stereo"), "0000 00 1f");
+        assert_eq!(short_name("hw:CARD=D500"), "D500");
+        assert_eq!(short_name("odj-deck-1"), "odj-deck-1");
     }
 
     #[test]

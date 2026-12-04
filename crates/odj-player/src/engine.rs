@@ -192,7 +192,8 @@ pub struct Snapshot {
     pub loop_in: Option<f64>,
     pub loop_out: Option<f64>,
     pub looping: bool,
-    pub loop_adjust: bool,
+    /// Which end of the loop the jog keys move, if either.
+    pub loop_adjust: Option<LoopEdge>,
     /// The auto loop, if any — see `Deck::auto_loop`.
     pub auto_loop: Option<(f64, f64)>,
     pub bpm: Option<f64>,
@@ -236,6 +237,13 @@ fn memory_covers(m: &Cue, pos: f64) -> bool {
     }
 }
 
+/// One end of a loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopEdge {
+    In,
+    Out,
+}
+
 pub struct Deck {
     pub track: Option<Arc<Track>>,
     out_rate: u32,
@@ -260,8 +268,8 @@ pub struct Deck {
     loop_in: Option<f64>,
     loop_out: Option<f64>,
     looping: bool,
-    /// Loop Out pressed while looping: the jog moves the out point.
-    loop_adjust: bool,
+    /// Loop In or Out pressed while looping: the jog moves that point.
+    loop_adjust: Option<LoopEdge>,
     /// A single slot for the last loop created by hand (`O`'s close or
     /// `L`'s auto loop) — unlike `loop_in`/`loop_out` (reused by
     /// Reloop-Exit for whatever loop you're currently at or just left,
@@ -337,7 +345,7 @@ impl Deck {
             loop_in: None,
             loop_out: None,
             looping: false,
-            loop_adjust: false,
+            loop_adjust: None,
             auto_loop: None,
             start_time: 0.0,
             brake_time: 0.25,
@@ -392,7 +400,7 @@ impl Deck {
             loop_in: self.loop_in,
             loop_out: self.loop_out,
             looping: self.looping,
-            loop_adjust: self.is_adjusting_loop(),
+            loop_adjust: self.loop_adjusting(),
             auto_loop: self.auto_loop,
             bpm: self.bpm(),
             grid: self.grid(),
@@ -440,7 +448,7 @@ impl Deck {
         self.pending = None;
         self.cancel_slips();
         self.looping = false;
-        self.loop_adjust = false;
+        self.loop_adjust = None;
         self.playing = false;
         self.speed = 0.0;
         self.reverse = false;
@@ -651,6 +659,31 @@ impl Deck {
         }
     }
 
+    /// Goes back to the start of the track and plays — a follower on the
+    /// master's next beat, as Play does.
+    pub fn start_play(&mut self) {
+        self.play_from(0.0);
+    }
+
+    /// Goes back to the cue point and plays: a stutter, pressed again and
+    /// again.
+    pub fn stutter(&mut self) {
+        self.play_from(self.cue);
+    }
+
+    fn play_from(&mut self, to: f64) {
+        if self.track.is_none() {
+            return;
+        }
+        self.pending = None;
+        self.cue_preview = false;
+        self.cancel_slips();
+        self.jump(to);
+        if !self.playing && !self.start_wait {
+            self.start_on_beat();
+        }
+    }
+
     /// Reverse; in slip mode, going forward again goes back to the ghost.
     pub fn toggle_reverse(&mut self) {
         self.reverse = !self.reverse;
@@ -701,7 +734,7 @@ impl Deck {
     pub fn hot_cue(&mut self, i: usize, held: bool) -> bool {
         let Some(h) = self.hot[i] else { return false };
         self.cue_preview = false;
-        self.loop_adjust = false;
+        self.loop_adjust = None;
         self.roll = None;
         if self.playing {
             if held {
@@ -929,7 +962,7 @@ impl Deck {
 
     fn call_memory_at(&mut self, i: usize) -> Option<usize> {
         let m = self.memories[i];
-        self.loop_adjust = false;
+        self.loop_adjust = None;
         self.cancel_slips();
         if self.playing && !self.cue_preview {
             self.jump_in_phase(m.pos, m.loop_out, None);
@@ -983,17 +1016,33 @@ impl Deck {
         false
     }
 
+    /// Deletes memory point `i` (0-based, in track order, as
+    /// [`call_memory_number`](Self::call_memory_number) numbers them) —
+    /// false if there's no such memory.
+    pub fn delete_memory_number(&mut self, i: usize) -> bool {
+        if i >= self.memories.len() {
+            return false;
+        }
+        self.memories.remove(i);
+        true
+    }
+
     // --- Loops ---------------------------------------------------------------
 
+    /// Sets the loop in point, or while looping toggles in-point adjustment.
     pub fn loop_in(&mut self) {
         if self.track.is_none() {
+            return;
+        }
+        if self.looping && self.loop_out.is_some() {
+            self.toggle_loop_adjust(LoopEdge::In);
             return;
         }
         let at = self.snap(self.pos);
         self.loop_in = Some(at);
         self.loop_out = None;
         self.set_looping(false, false);
-        self.loop_adjust = false;
+        self.loop_adjust = None;
         self.cue = at;
     }
 
@@ -1001,8 +1050,7 @@ impl Deck {
     /// Quantized, it goes on the nearest beat at least a beat after the in point.
     pub fn loop_out(&mut self) {
         if self.looping && self.loop_out.is_some() {
-            self.loop_adjust = !self.loop_adjust;
-            self.grid_adjust &= !self.loop_adjust;
+            self.toggle_loop_adjust(LoopEdge::Out);
             return;
         }
         let Some(start) = self.loop_in else { return };
@@ -1033,7 +1081,7 @@ impl Deck {
 
     /// Exits the loop, or goes back into the last one (on the beat when quantizing).
     pub fn reloop_exit(&mut self) {
-        self.loop_adjust = false;
+        self.loop_adjust = None;
         if self.looping {
             self.set_looping(false, true);
             self.pending = None;
@@ -1133,8 +1181,14 @@ impl Deck {
     /// Jumps `dir` (±1) times the beatjump size; while looping the loop moves
     /// along. False without a grid.
     pub fn beat_jump(&mut self, dir: f64) -> bool {
+        self.beat_jump_by(dir * self.jump_beats)
+    }
+
+    /// Jumps `beats` beats (negative: back), whatever the beatjump size;
+    /// while looping the loop moves along. False without a grid.
+    pub fn beat_jump_by(&mut self, beats: f64) -> bool {
         let Some(beat) = self.beat_frames() else { return false };
-        let d = dir * self.jump_beats * beat;
+        let d = beats * beat;
         if self.looping
             && let (Some(a), Some(b)) = (self.loop_in, self.loop_out)
         {
@@ -1184,21 +1238,41 @@ impl Deck {
         }
     }
 
-    pub fn is_adjusting_loop(&self) -> bool {
-        self.loop_adjust && self.looping
+    /// Starts adjusting `edge` of the loop, switches to it from the other
+    /// end, or stops adjusting it.
+    fn toggle_loop_adjust(&mut self, edge: LoopEdge) {
+        self.loop_adjust = if self.loop_adjust == Some(edge) { None } else { Some(edge) };
+        if self.loop_adjust.is_some() {
+            self.grid_adjust = false;
+        }
     }
 
-    /// Moves the loop out point while adjusting, like turning the jog.
-    pub fn adjust_loop_out(&mut self, cd_frames: f64) {
+    pub fn is_adjusting_loop(&self) -> bool {
+        self.loop_adjusting().is_some()
+    }
+
+    /// Which end of the loop is being adjusted, if either.
+    pub fn loop_adjusting(&self) -> Option<LoopEdge> {
+        self.loop_adjust.filter(|_| self.looping)
+    }
+
+    /// Moves the end of the loop being adjusted, like turning the jog: at
+    /// least 10 ms from the other end, and the playhead kept inside.
+    pub fn adjust_loop(&mut self, cd_frames: f64) {
         let (Some(start), Some(end)) = (self.loop_in, self.loop_out) else { return };
-        if !self.is_adjusting_loop() {
-            return;
-        }
+        let Some(edge) = self.loop_adjusting() else { return };
         let sr = self.sample_rate();
-        let end = (end + cd_frames * sr / CD_FRAMES).clamp(start + sr * 0.01, self.last_frame());
+        let delta = cd_frames * sr / CD_FRAMES;
+        let (start, end) = match edge {
+            LoopEdge::In => ((start + delta).clamp(0.0, end - sr * 0.01), end),
+            LoopEdge::Out => (start, (end + delta).clamp(start + sr * 0.01, self.last_frame())),
+        };
+        self.loop_in = Some(start);
         self.loop_out = Some(end);
         if self.pos >= end {
             self.jump(start + (self.pos - start) % (end - start));
+        } else if self.pos < start {
+            self.jump(start);
         }
     }
 
@@ -1278,7 +1352,9 @@ impl Deck {
             return false;
         }
         self.grid_adjust = !self.grid_adjust;
-        self.loop_adjust &= !self.grid_adjust;
+        if self.grid_adjust {
+            self.loop_adjust = None;
+        }
         true
     }
 
@@ -1445,6 +1521,19 @@ impl Deck {
         Some((other.deck, link::wrap(beat - ratio * other.beat_at(h.time))))
     }
 
+    /// The beatmatch guide's tempo: how many times faster this deck would
+    /// have to play to match the deck it's beatmatched against (above 1:
+    /// it's slower) — at that deck's tempo, or half or double it,
+    /// whichever's nearer. `None` unless both play, and while synced,
+    /// when sync does the matching.
+    pub fn tempo_guide(&self) -> Option<f64> {
+        if self.synced {
+            return None;
+        }
+        let bpm = self.grid()?.bpm * self.tempo_factor();
+        Some(link::match_tempo(bpm, self.beatmatched()?.bpm?).0)
+    }
+
     /// The deck to beatmatch against: the leader, else the playing master,
     /// else any deck playing; only while both play.
     fn beatmatched(&self) -> Option<&Packet> {
@@ -1564,6 +1653,24 @@ impl Deck {
         let max = self.range.percent();
         self.tempo = ((self.tempo + steps * step) / step).round() * step;
         self.tempo = self.tempo.clamp(-max, max);
+        true
+    }
+
+    /// Where the tempo fader is, in percent, and on which range.
+    pub fn tempo_fader(&self) -> (f64, TempoRange) {
+        (self.tempo, self.range)
+    }
+
+    /// Sets the tempo fader outright, to `percent` (clamped to the range,
+    /// on its steps) — a controller's own tempo fader; false while
+    /// following a master's tempo.
+    pub fn set_tempo(&mut self, percent: f64) -> bool {
+        if self.follows().is_some() {
+            return false;
+        }
+        let step = self.range.step();
+        let max = self.range.percent();
+        self.tempo = ((percent / step).round() * step).clamp(-max, max);
         true
     }
 
@@ -1875,6 +1982,47 @@ mod tests {
         let mut d = Deck::new(SR);
         d.load(Arc::new(silent), &TrackMemory::default(), false);
         assert!(!d.beat_jump(1.0), "no grid, no beatjump");
+    }
+
+    #[test]
+    fn beatjump_pads_jump_their_own_size() {
+        let mut d = deck();
+        d.play_pause();
+        run(&mut d, 30_000);
+        assert!(d.beat_jump_by(-1.0));
+        assert_eq!(d.pos, 30_000.0 - 24_000.0);
+        assert!(d.beat_jump_by(8.0));
+        assert_eq!(d.pos, 30_000.0 + 7.0 * 24_000.0);
+        assert_eq!(d.jump_beats, 4.0, "the beatjump size isn't touched");
+    }
+
+    #[test]
+    fn memories_are_deleted_by_number() {
+        let mut d = deck();
+        for pos in [beat(2.0), beat(6.0)] {
+            d.pos = pos;
+            d.cue = pos;
+            d.store_memory();
+        }
+        assert!(!d.delete_memory_number(2), "no third one");
+        assert!(d.delete_memory_number(0));
+        assert_eq!(d.memories.len(), 1);
+        assert_eq!(d.memories[0].pos, beat(6.0), "the second is now the first");
+    }
+
+    #[test]
+    fn start_play_and_stutter_play_from_the_start_and_the_cue() {
+        let mut d = deck();
+        d.pos = beat(4.0);
+        d.cue = beat(4.0);
+        run(&mut d, 1000);
+        d.start_play();
+        assert!(d.is_playing());
+        assert_eq!(d.pos, 0.0);
+        run(&mut d, 30_000);
+        d.stutter();
+        assert!(d.is_playing(), "still playing");
+        assert_eq!(d.pos, beat(4.0), "back at the cue");
     }
 
     #[test]
@@ -2326,7 +2474,7 @@ mod tests {
         follow(&mut d, &mut t, 0.02, &master(135.0, 0.0));
         assert_eq!(d.follows(), Some(1));
         assert!((d.tempo - 12.5).abs() < 1e-9);
-        assert!(!d.move_tempo(1.0) && !d.reset_tempo(), "the tempo keys are locked");
+        assert!(!d.move_tempo(1.0) && !d.reset_tempo() && !d.set_tempo(3.0), "the tempo keys (and fader) are locked");
         assert!(d.quantize(), "quantize is on while synced");
         // Half or double, whichever is nearer.
         follow(&mut d, &mut t, 0.02, &master(250.0, 0.0));
@@ -2341,6 +2489,15 @@ mod tests {
         assert_eq!(d.range, TempoRange::R16);
         assert!(!d.quantize());
         assert!(d.move_tempo(1.0));
+    }
+
+    #[test]
+    fn set_tempo_lands_on_the_ranges_steps_within_it() {
+        let mut d = deck(); // R10: ±10%, 0.05% steps
+        assert!(d.set_tempo(2.51));
+        assert!((d.tempo - 2.5).abs() < 1e-9, "rounded to a 0.05% step");
+        d.set_tempo(-40.0);
+        assert!((d.tempo + 10.0).abs() < 1e-9, "clamped to the range");
     }
 
     #[test]
@@ -2673,6 +2830,28 @@ mod tests {
     }
 
     #[test]
+    fn loop_in_adjust_moves_the_in_point() {
+        let mut d = deck();
+        d.play_pause();
+        d.loop_in();
+        run(&mut d, 24_000);
+        d.loop_out();
+        d.loop_in();
+        assert_eq!(d.loop_adjusting(), Some(LoopEdge::In), "Loop In while looping adjusts the start");
+        assert!(d.snapshot().looping, "and the loop goes on");
+        d.adjust_loop(7.5);
+        assert_eq!(d.loop_in, Some(SR as f64 / 10.0));
+        assert_eq!(d.loop_out, Some(24_000.0), "the end stays");
+        assert!(d.pos >= SR as f64 / 10.0, "the playhead kept inside");
+        d.adjust_loop(1000.0);
+        assert!(d.loop_in.unwrap() < 24_000.0, "can't go past the out point");
+        d.loop_out();
+        assert_eq!(d.loop_adjusting(), Some(LoopEdge::Out), "Loop Out switches to the end");
+        d.loop_out();
+        assert_eq!(d.loop_adjusting(), None);
+    }
+
+    #[test]
     fn loop_out_adjust_moves_out_point() {
         let mut d = deck();
         d.play_pause();
@@ -2680,13 +2859,13 @@ mod tests {
         run(&mut d, 24_000);
         d.loop_out();
         assert!(!d.is_adjusting_loop());
-        d.adjust_loop_out(75.0); // ignored outside adjust mode
+        d.adjust_loop(75.0); // ignored outside adjust mode
         assert_eq!(d.loop_out, Some(24_000.0));
         d.loop_out();
         assert!(d.is_adjusting_loop());
-        d.adjust_loop_out(75.0);
+        d.adjust_loop(75.0);
         assert_eq!(d.loop_out, Some(24_000.0 + SR as f64));
-        d.adjust_loop_out(-1000.0); // can't go before the in point
+        d.adjust_loop(-1000.0); // can't go before the in point
         assert!(d.loop_out.unwrap() > 0.0);
         d.loop_out();
         assert!(!d.is_adjusting_loop());

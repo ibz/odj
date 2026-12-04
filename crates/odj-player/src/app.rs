@@ -11,7 +11,6 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use odj_core::crates::{self, Availability, AvailabilityChecker, Crate, CrateTrack};
 use odj_core::library::{Browser, fuzzy_match, siblings};
 use odj_core::library_index::{IndexRefresher, LibraryIndex, RefreshProgress};
-use odj_core::link;
 use odj_core::memory::{LibraryTrack, Memory, RecentTrack, TrackMemory};
 use odj_core::pad_midi::PadMidi;
 use odj_core::track::Track;
@@ -575,6 +574,15 @@ pub struct App {
     pub midi: PadMidi,
     /// Where pad presses (on the MIDI thread) report what they did.
     midi_status: mpsc::Receiver<String>,
+    /// This deck's number, once known (see [`Self::set_midi`]).
+    deck_number: Option<u8>,
+    /// The deck section of the controller the pads use, if it has a
+    /// built-in one — see `transport.rs`.
+    transport: Option<crate::transport::Transport>,
+    /// The device [`Self::transport`] was last opened for (or tried, and
+    /// had no deck section, or wasn't plugged in) — so it's only tried
+    /// again once the pads move to another device.
+    transport_tried: Option<String>,
     pub crate_browser: CrateBrowser,
     pub recent_browser: RecentBrowser,
     pub known_tracks_browser: KnownTracksBrowser,
@@ -633,6 +641,9 @@ impl App {
         Self {
             midi,
             midi_status,
+            deck_number: None,
+            transport: None,
+            transport_tried: None,
             deck,
             browser,
             memory,
@@ -1374,8 +1385,10 @@ impl App {
             Some(_) => SEARCH,
             None => 0.0,
         };
-        let bend = amount(&self.bend_up) - amount(&self.bend_down);
-        let search = speed(&self.search_fwd) - speed(&self.search_back);
+        let (jog_bend, jog_search) =
+            self.transport.as_ref().map_or((0.0, 0.0), |t| t.jog.lock().unwrap_or_else(|e| e.into_inner()).read());
+        let bend = amount(&self.bend_up) - amount(&self.bend_down) + jog_bend;
+        let search = speed(&self.search_fwd) - speed(&self.search_back) + jog_search;
         let mut deck = self.deck();
         deck.bend = bend;
         deck.search = search;
@@ -1388,7 +1401,113 @@ impl App {
         let (midi, rx) = crate::midi::pad_midi(self.deck.clone(), Some(deck), crate::midi::load(deck));
         self.midi = midi;
         self.midi_status = rx;
+        self.deck_number = Some(deck);
         self.midi.restore(false);
+        self.update_transport();
+    }
+
+    /// Follows the pads' device with its deck section (Play, Cue, the
+    /// tempo fader, …), if it has a built-in one for this deck, and
+    /// handles whatever its buttons had to say.
+    fn update_transport(&mut self) {
+        if self.transport_tried != self.midi.device {
+            self.transport_tried = self.midi.device.clone();
+            self.transport = match (&self.midi.device, self.deck_number) {
+                (Some(device), Some(n)) => crate::transport::open(device, n, self.deck.clone()),
+                _ => None,
+            };
+        }
+        let events: Vec<_> = self.transport.as_ref().map(|t| t.events.try_iter().collect()).unwrap_or_default();
+        for event in events {
+            match event {
+                crate::transport::Event::Status(msg) => self.set_status(msg),
+                crate::transport::Event::SizesChanged => self.save_sizes(),
+                crate::transport::Event::MemoryDeleted(i) => {
+                    self.remember();
+                    self.set_status(format!("Memory {} deleted", i + 1));
+                }
+                crate::transport::Event::Browse(b) => self.controller_browse(b),
+            }
+        }
+    }
+
+    /// Shows the deck on its controller's lights, if it has any.
+    fn show_lights(&mut self) {
+        if self.transport.is_none() {
+            return;
+        }
+        let (snap, guide) = {
+            let deck = self.deck();
+            (deck.snapshot(), deck.tempo_guide())
+        };
+        if let Some(transport) = &mut self.transport {
+            transport.show(&snap, guide);
+        }
+    }
+
+    /// Closes whichever browse screen is open, as `Esc` does — pressed
+    /// as often as it takes: the first can just clear a search, and in
+    /// a folder picked from Music folders, it backs out to that tab.
+    fn close_browsing(&mut self) {
+        for _ in 0..4 {
+            if !self.is_browsing() {
+                break;
+            }
+            self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+    }
+
+    /// Whether one of the browse screens (Tab's) is open.
+    fn is_browsing(&self) -> bool {
+        // `self.browser` is also reused by the Music folders tab as a
+        // plain "pick a directory" utility (adding a brand new one) —
+        // Tab shouldn't flip browse tabs during that unrelated use,
+        // only while it's genuinely the Folder tab.
+        let plain_browser = self.browser.open && !self.picking_music_dir;
+        plain_browser
+            || self.crate_browser.is_open()
+            || self.recent_browser.is_open()
+            || self.known_tracks_browser.is_open()
+            || self.picking_folder.is_some()
+            || self.crates_tab_open
+            || self.music_folders_open
+    }
+
+    /// A controller's browser, working the browse screens as their keys
+    /// do: Load opens them, or closes them if they're open; the encoder
+    /// moves through the list, and turned with Shift held through the
+    /// tabs; pushed it loads the track picked (or opens the folder), and
+    /// pushed with Shift held goes to the next tab too.
+    /// Every deck hears the encoder, and every deck's Load: another
+    /// deck's Load closes this one's browse screen, so only one is open
+    /// at a time and the encoder only ever works that one.
+    fn controller_browse(&mut self, browse: crate::transport::Browse) {
+        use crate::transport::Browse;
+        let press = |app: &mut Self, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        match (browse, self.is_browsing()) {
+            (Browse::Load, false) => press(self, KeyCode::Tab),
+            (Browse::Load | Browse::OtherLoad, true) => self.close_browsing(),
+            (Browse::Push, true) => press(self, KeyCode::Enter),
+            (Browse::ShiftPush, true) => press(self, KeyCode::Tab),
+            (Browse::ShiftScroll(steps), true) => {
+                // As a terminal sends Shift+Tab: BackTab, with Shift.
+                let key = if steps < 0 {
+                    KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
+                } else {
+                    KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+                };
+                for _ in 0..steps.unsigned_abs() {
+                    self.handle_key(key);
+                }
+            }
+            (Browse::Scroll(steps), true) => {
+                let code = if steps < 0 { KeyCode::Up } else { KeyCode::Down };
+                for _ in 0..steps.unsigned_abs() {
+                    press(self, code);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Shows whatever the MIDI side has to say — a pad press, or Settings'
@@ -1404,8 +1523,10 @@ impl App {
 
     pub fn tick(&mut self) {
         self.take_midi_status();
+        self.update_transport();
         self.finish_loading();
         self.apply_holds();
+        self.show_lights();
         self.update_video();
         self.crate_browser.poll();
         self.finish_search_for_missing_tracks();
@@ -1495,18 +1616,7 @@ impl App {
             self.handle_release(code);
         } else {
             let repeat = key.kind == KeyEventKind::Repeat;
-            // `self.browser` is also reused by the Music folders tab as a
-            // plain "pick a directory" utility (adding a brand new one) —
-            // Tab shouldn't flip browse tabs during that unrelated use,
-            // only while it's genuinely the Folder tab.
-            let plain_browser = self.browser.open && !self.picking_music_dir;
-            let browsing = plain_browser
-                || self.crate_browser.is_open()
-                || self.recent_browser.is_open()
-                || self.known_tracks_browser.is_open()
-                || self.picking_folder.is_some()
-                || self.crates_tab_open
-                || self.music_folders_open;
+            let browsing = self.is_browsing();
             if ctrl && code == KeyCode::Char('c') {
                 self.quit = true;
             } else if browsing && !repeat && code == KeyCode::Tab {
@@ -1716,15 +1826,16 @@ impl App {
                 }
             }
             KeyCode::Char('x') if once => self.delete_memory_key(),
-            KeyCode::Char('i') if once => self.deck().loop_in(),
+            KeyCode::Char('i') if once => {
+                let said = crate::actions::loop_in(&mut self.deck());
+                if let Some(msg) = said {
+                    self.set_status(msg);
+                }
+            }
             KeyCode::Char('o') if once => {
-                let adjusting = {
-                    let mut deck = self.deck();
-                    deck.loop_out();
-                    deck.is_adjusting_loop()
-                };
-                if adjusting {
-                    self.set_status("Loop out adjust: , / . move the out point (Shift: ×10), O to finish");
+                let said = crate::actions::loop_out(&mut self.deck());
+                if let Some(msg) = said {
+                    self.set_status(msg);
                 }
             }
             KeyCode::Char('p') if once && shift => {
@@ -1749,8 +1860,9 @@ impl App {
                 }
             }
             KeyCode::Char('l') if once => {
-                if !self.deck().beat_loop() {
-                    self.set_status("Auto loops need a beat grid (tap the BPM with A)");
+                let said = crate::actions::beat_loop(&mut self.deck());
+                if let Some(msg) = said {
+                    self.set_status(msg);
                 }
             }
             KeyCode::Char(c @ ('[' | ']')) => {
@@ -1784,8 +1896,8 @@ impl App {
                 }
             }
             KeyCode::Char('z') if once => {
-                let on = self.deck().toggle_slip();
-                self.set_status(if on { "Slip on" } else { "Slip off" });
+                let msg = crate::actions::toggle_slip(&mut self.deck());
+                self.set_status(msg);
             }
 
             KeyCode::Up | KeyCode::Down if self.deck().is_adjusting_grid() => {
@@ -1806,20 +1918,12 @@ impl App {
                 }
             }
             KeyCode::Char('f') if once && shift => {
-                let claimed = self.deck().claim_master(link::now());
-                if claimed {
-                    self.set_status("Master: synced decks follow this one");
-                } else {
-                    self.set_status("The master needs a beat grid (tap the BPM with A)");
-                }
+                let msg = crate::actions::claim_master(&mut self.deck());
+                self.set_status(msg);
             }
             KeyCode::Char('f') if once => {
-                let on = self.deck().toggle_sync();
-                match on {
-                    Some(true) => self.set_status("Sync on"),
-                    Some(false) => self.set_status("Sync off, the tempo stays"),
-                    None => self.set_status("Sync needs a beat grid (tap the BPM with A)"),
-                }
+                let msg = crate::actions::toggle_sync(&mut self.deck());
+                self.set_status(msg);
             }
             KeyCode::Char('g') if once => self.deck().cycle_range(),
             KeyCode::Char('h') if once => {
@@ -1843,7 +1947,7 @@ impl App {
                 if adjusting_grid {
                     self.deck().shift_grid(sign * if shift { 10.0 } else { 1.0 });
                 } else if adjusting {
-                    self.deck().adjust_loop_out(sign * if shift { 10.0 } else { 1.0 });
+                    self.deck().adjust_loop(sign * if shift { 10.0 } else { 1.0 });
                 } else if !playing {
                     let mut deck = self.deck();
                     if shift {
@@ -1870,16 +1974,9 @@ impl App {
                 self.set_status("Beat grid reset to detected");
             }
             KeyCode::Char('a') if once => self.tap(),
-            KeyCode::Char('q') if once && self.deck().is_synced() => {
-                self.set_status("Quantize stays on while synced, so the deck stays in phase");
-            }
             KeyCode::Char('q') if once => {
-                let on = self.deck().toggle_quantize();
-                match on {
-                    Some(true) => self.set_status("Quantize on for this track"),
-                    Some(false) => self.set_status("Quantize off for this track"),
-                    None => self.set_status("Quantize needs a beat grid (tap the BPM with A)"),
-                }
+                let msg = crate::actions::toggle_quantize(&mut self.deck());
+                self.set_status(msg);
             }
             KeyCode::Char('d') if once => {
                 if self.deck().set_downbeat() {
@@ -2285,7 +2382,7 @@ mod tests {
             })
             .collect();
         for k in [
-            "Space", "C", "Space while holding C", "1 2 3", "E", "Shift+1 2 3", "I / O / P", "O while looping", "L",
+            "Space", "C", "Space while holding C", "1 2 3", "E", "Shift+1 2 3", "I / O / P", "I / O while looping", "L",
             "- / =", "Shift+- / =", "; (hold)", "Z", "W / J / K / X", "[ / ]", "↑ / ↓", "0 / G",
             ", / .", "Q", "F", "Shift+F", "A", "Shift+A", "D", "Y", "← / →", "B / N", "R", "T", "Shift+T", "S / V",
             "Tab",
@@ -2331,7 +2428,7 @@ mod tests {
         press(&mut app, KeyCode::Char('l'), false);
         app.status = None;
         let footer = footer_row(&app);
-        assert!(footer.contains("exit loop") && footer.contains("adjust loop") && footer.contains("halve/double"), "{footer}");
+        assert!(footer.contains("exit loop") && footer.contains("adjust start/end") && footer.contains("halve/double"), "{footer}");
         assert!(!footer.contains("play"), "{footer}");
 
         // Loop out adjust (O again, while looping): only its own keys.
@@ -2517,6 +2614,32 @@ mod tests {
         let auto_cue = app.auto_cue();
         press(&mut app, KeyCode::Enter, false); // row 0: auto-cue
         assert_eq!(app.auto_cue(), !auto_cue);
+    }
+
+    #[test]
+    fn load_opens_and_closes_the_browse_screen_and_the_other_decks_load_closes_it() {
+        use crate::transport::Browse;
+        let mut app = app();
+        app.controller_browse(Browse::Push);
+        assert!(!app.is_browsing(), "push loads from an open browse screen; there's none");
+        app.controller_browse(Browse::Load);
+        assert!(app.is_browsing(), "Load opens it");
+        let tab = |app: &App| app.browse_tab;
+        let first = tab(&app);
+        app.controller_browse(Browse::ShiftScroll(1));
+        assert_ne!(tab(&app), first, "Shift+turn: the next tab");
+        app.controller_browse(Browse::ShiftScroll(-1));
+        assert_eq!(tab(&app), first, "and back");
+        assert!(app.is_browsing());
+        app.controller_browse(Browse::Load);
+        assert!(!app.is_browsing(), "and closes it");
+
+        app.controller_browse(Browse::Load);
+        press(&mut app, KeyCode::Char('x'), false); // a search filter, which Esc clears first
+        app.controller_browse(Browse::OtherLoad);
+        assert!(!app.is_browsing(), "the other deck's Load closes it, filter or not");
+        app.controller_browse(Browse::OtherLoad);
+        assert!(!app.is_browsing(), "and never opens it");
     }
 
     #[test]

@@ -1,8 +1,10 @@
+mod actions;
 mod app;
 mod engine;
 mod midi;
 mod stretch;
 mod sync;
+mod transport;
 mod ui;
 mod video;
 

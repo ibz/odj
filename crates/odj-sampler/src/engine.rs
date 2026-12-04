@@ -186,6 +186,8 @@ pub struct Pad {
 #[derive(Clone, Copy, Default)]
 pub struct PadState {
     pub playing: bool,
+    /// A sample's on it.
+    pub loaded: bool,
     /// Playback position, 0..1 of the sample.
     pub progress: f32,
 }
@@ -223,6 +225,7 @@ impl Sampler {
     pub fn snapshot(&self) -> Snapshot {
         let state = |v: &Voice, s: Option<&Sample>| PadState {
             playing: v.active,
+            loaded: s.is_some(),
             progress: s.map_or(0.0, |s| v.pos.min(s.frames) as f32 / s.frames.max(1) as f32),
         };
         Snapshot {

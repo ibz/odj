@@ -44,6 +44,10 @@ pub type PadHandler = Arc<dyn Fn(usize, bool) + Send + Sync>;
 /// settings file.
 pub type SaveFn = Box<dyn Fn(&PadConfig) -> std::io::Result<()> + Send>;
 
+/// A controller's built-in pad notes for this app, by its stable name —
+/// `None` for one it has none for (see [`PadMidi::with_built_in`]).
+pub type BuiltInFn = Box<dyn Fn(&str) -> Option<PadNotes> + Send>;
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PadConfig {
     /// The stable name of the MIDI input in use (see
@@ -328,6 +332,7 @@ pub struct PadMidi {
     status: Option<String>,
     handler: PadHandler,
     save: SaveFn,
+    built_in: Option<BuiltInFn>,
 }
 
 impl PadMidi {
@@ -343,24 +348,73 @@ impl PadMidi {
             status: None,
             handler,
             save,
+            built_in: None,
         }
     }
 
+    /// Gives controllers with a built-in mapping (see
+    /// `crate::midi_profiles`) their pads without learning: picked, or
+    /// found plugged in at [`Self::restore`], such a controller gets
+    /// `built_in`'s notes saved as if learned — so they show, and can be
+    /// changed or forgotten, like any learned ones.
+    pub fn with_built_in(mut self, built_in: BuiltInFn) -> Self {
+        self.built_in = Some(built_in);
+        self
+    }
+
+    /// `name`'s learned notes, or — if it has none and a built-in
+    /// mapping — those, saved as its learned ones from now on.
+    fn notes_or_built_in(&mut self, name: &str) -> Option<PadNotes> {
+        if let Some(notes) = self.config.pad_notes_for(name) {
+            return Some(notes);
+        }
+        let notes = self.built_in.as_ref()?(name)?;
+        self.config.set_pad_notes_for(name.to_string(), notes);
+        let _ = (self.save)(&self.config);
+        Some(notes)
+    }
+
     /// Reconnects the remembered device, no picker: `config.last` by
-    /// stable name if it's plugged in and has pads learned. With
-    /// `or_only_known`, failing that, the one device with learned pads
-    /// that's currently present (only when exactly one is) — fine for an
-    /// app with one instance, but not for one with several running at
-    /// once, which would all grab the same device.
+    /// stable name if it's plugged in and has pads learned (or built in).
+    ///
+    /// Failing that, a plugged-in controller with built-in pads for this
+    /// app (see [`Self::with_built_in`]) — safe to take unasked even with
+    /// several instances running, since each gets only its own part of it
+    /// (one deck's pads each). It only becomes the remembered device if
+    /// none was remembered yet, so a remembered one that's merely
+    /// unplugged right now is still restored once it's back.
+    ///
+    /// With `or_only_known`, failing both, the one device with learned
+    /// pads that's currently present (only when exactly one is) — fine
+    /// for an app with one instance, but not for one with several running
+    /// at once, which would all grab the same device.
     pub fn restore(&mut self, or_only_known: bool) {
         if let Some(name) = self.config.last.clone()
             && let Some(port_id) = crate::midi::port_id_for(&name)
-            && let Some(notes) = self.config.pad_notes_for(&name)
+            && let Some(notes) = self.notes_or_built_in(&name)
             && let Some(conn) = connect(&port_id, self.handler.clone(), notes)
         {
             self.conn = Some(conn);
             self.device = Some(name);
             return;
+        }
+        if let Some(built_in) = &self.built_in {
+            let found = crate::midi::list_ports().into_iter().find_map(|(id, label)| {
+                let name = crate::midi::stable_name(&id, &label);
+                built_in(&name).is_some().then_some((id, name))
+            });
+            if let Some((id, name)) = found
+                && let Some(notes) = self.notes_or_built_in(&name)
+                && let Some(conn) = connect(&id, self.handler.clone(), notes)
+            {
+                self.conn = Some(conn);
+                self.device = Some(name.clone());
+                if self.config.last.is_none() {
+                    self.config.last = Some(name);
+                    let _ = (self.save)(&self.config);
+                }
+                return;
+            }
         }
         if !or_only_known {
             return;
@@ -480,14 +534,14 @@ impl PadMidi {
     }
 
     /// Switches to the present device `name`: connects it straight away
-    /// if any of its pads were learned before, otherwise queues the
-    /// 16-pad walkthrough first.
+    /// if any of its pads were learned before (or are built in),
+    /// otherwise queues the 16-pad walkthrough first.
     fn use_device(&mut self, name: &str) {
         let Some(port_id) = crate::midi::port_id_for(name) else {
             self.status = Some(format!("MIDI device {name} is not connected"));
             return;
         };
-        match self.config.pad_notes_for(name) {
+        match self.notes_or_built_in(name) {
             Some(notes) if self.device.as_deref() != Some(name) => self.connect_device(&port_id, name, notes),
             Some(_) => {}
             None => self.learn = Some(LearnRequest { name: name.to_string(), port_id, pad: None }),
@@ -797,6 +851,22 @@ mod tests {
         let notes = m.pad_notes_of("zzz-not-a-real-pad");
         assert_eq!(notes[0], any(40));
         assert_eq!(notes[4], None);
+    }
+
+    #[test]
+    fn built_in_pads_are_saved_as_learned_ones_and_learned_ones_win() {
+        let (m, saved) = midi();
+        let built_in: PadNotes = std::array::from_fn(|i| (i < 8).then(|| on(6, i as u8)));
+        let mut m = m.with_built_in(Box::new(move |name| (name == "zzz-built-in").then_some(built_in)));
+
+        assert_eq!(m.notes_or_built_in("zzz-unknown"), None, "nothing learned, nothing built in");
+        assert_eq!(m.notes_or_built_in("zzz-built-in"), Some(built_in));
+        assert_eq!(m.config.pad_notes_for("zzz-built-in"), Some(built_in), "kept as learned notes");
+        assert!(!saved.lock().unwrap().is_empty(), "and saved");
+
+        // Changing one pad sticks: the built-in notes don't come back.
+        m.set_pad_note("zzz-built-in", 0, any(60));
+        assert_eq!(m.notes_or_built_in("zzz-built-in").unwrap()[0], any(60));
     }
 
     #[test]

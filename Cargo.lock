@@ -1632,6 +1632,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cpal",
+ "midir",
  "odj-core",
  "pkg-config",
  "ratatui",

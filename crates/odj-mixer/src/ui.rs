@@ -31,7 +31,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Widget};
 
 use odj_core::audio;
-use odj_core::filter::{MAX_DB, MIN_DB};
 use odj_core::midi::MidiKey;
 use odj_core::tui::{AMBER, DIM, Help, PAGE_HINT, Page, centered, draw_help, key_hint, tab_span, wrap};
 
@@ -44,13 +43,21 @@ use crate::routing::{Param, Routing, TRACKS};
 /// multiplies it, same convention odj-player's own (now-removed) Mixer
 /// overlay used.
 const VOLUME_STEP: f32 = 0.05;
-/// Likewise for an EQ band, in dB.
+/// Likewise for an EQ band, and for Trim, in dB.
 const EQ_STEP: f32 = 1.0;
+/// Likewise for the Filter knob (`-1..=1`), and the crossfader (`0..=1`).
+const FILTER_STEP: f32 = 0.05;
+const CROSSFADER_STEP: f32 = 0.05;
 /// How wide one channel strip is, borders included.
-const STRIP_WIDTH: u16 = 17;
-/// The 4 controls a strip's cursor moves between: High, Mid, Low,
-/// Volume (top to bottom, same order a real channel strip reads).
-const CONTROLS: usize = 4;
+const STRIP_WIDTH: u16 = 19;
+/// How wide a strip's row labels are ("Trim", "High", …, "Φ"), padded to
+/// line their bars up.
+const ROW_LABEL_WIDTH: usize = 4;
+/// The 6 controls a strip's cursor moves between: Trim, High, Mid, Low,
+/// Filter, Volume (top to bottom, same order a real channel strip reads).
+const CONTROLS: usize = 6;
+/// Which of [`CONTROLS`] is the Volume fader.
+const VOLUME_ROW: usize = 5;
 /// How long [`auto_connect`] leaves a failed device alone before trying
 /// it again — long enough that a genuinely gone device doesn't spam
 /// retries (or the log) every single frame, short enough that one
@@ -101,8 +108,10 @@ pub const HELP: &[Page] = &[
         "Mixer",
         &[
             ("← / →", "Move between channels"),
-            ("↑ / ↓", "Move between controls: High, Mid, Low, Volume"),
+            ("↑ / ↓", "Move between controls: Trim, High, Mid, Low, Filter, Volume"),
             ("+ / -", "Adjust the selected control (Shift: ×4)"),
+            ("[ / ]", "Move the crossfader left / right (Shift: ×4): odd-numbered decks on the left, even on the right"),
+            ("\\", "Centre the crossfader"),
             ("R", "Enter multi-track recorder"),
             ("`", "Settings: pick channels, manage MIDI mappings, pick/change the output or controller"),
         ],
@@ -131,15 +140,19 @@ fn param_label(p: Param) -> &'static str {
         Param::Low => "Low",
         Param::Mid => "Mid",
         Param::High => "High",
+        Param::Trim => "Trim",
+        Param::Filter => "Filter",
     }
 }
 
 /// Which control row `i` is.
 fn control_param(i: usize) -> Param {
     match i {
-        0 => Param::High,
-        1 => Param::Mid,
-        2 => Param::Low,
+        0 => Param::Trim,
+        1 => Param::High,
+        2 => Param::Mid,
+        3 => Param::Low,
+        4 => Param::Filter,
         _ => Param::Volume,
     }
 }
@@ -147,11 +160,13 @@ fn control_param(i: usize) -> Param {
 /// `(min, max, step-per-press)` for adjusting `param`, `shift` quadrupling
 /// the step — same convention odj-player's own Mixer overlay used.
 fn step_for(param: Param, shift: bool) -> (f32, f32, f32) {
-    if param == Param::Volume {
-        (0.0, 1.0, if shift { VOLUME_STEP * 4.0 } else { VOLUME_STEP })
-    } else {
-        (MIN_DB, MAX_DB, if shift { EQ_STEP * 4.0 } else { EQ_STEP })
-    }
+    let (min, _, max) = param.range();
+    let step = match param {
+        Param::Volume => VOLUME_STEP,
+        Param::Low | Param::Mid | Param::High | Param::Trim => EQ_STEP,
+        Param::Filter => FILTER_STEP,
+    };
+    (min, max, if shift { step * 4.0 } else { step })
 }
 
 /// Keeps the *end* of `s` when it's longer than `max` chars, eliding the
@@ -438,11 +453,14 @@ fn set_buffer_frames_setting(frames: u32) {
 /// already: an entry with nothing mapped in it isn't a controller
 /// worth remembering (see [`ControllerRow`]) — [`bind_knob`] is what
 /// actually creates one, the first time something's mapped on it.
+/// The exception is a controller with a built-in mapping (see
+/// `midi::seed_built_in`), which is saved with it straight away.
 /// Returns whatever `name` already has mapped (or an empty map if
 /// it's never been used before), for the caller to seed a fresh
 /// `Targets` with when switching to it live (see [`run`]'s MIDI tab).
 fn set_controller(name: &str) -> HashMap<String, MidiKey> {
     let mut settings = odj_core::memory::load_settings();
+    midi::seed_built_in(&mut settings, name);
     let knobs = settings.mixer_midi_controllers.get(name).cloned().unwrap_or_default();
     settings.mixer_midi_last = Some(name.to_string());
     let _ = odj_core::memory::save_settings(&settings);
@@ -461,6 +479,7 @@ fn set_controller(name: &str) -> HashMap<String, MidiKey> {
 fn forget_controller(name: &str) {
     let mut settings = odj_core::memory::load_settings();
     settings.mixer_midi_controllers.remove(name);
+    settings.mixer_midi_profile_versions.remove(name);
     if settings.mixer_midi_last.as_deref() == Some(name) {
         settings.mixer_midi_last = None;
     }
@@ -477,7 +496,7 @@ fn forget_controller(name: &str) {
 fn unmapped_targets(deck_entries: &[Entry], already: &HashMap<String, MidiKey>) -> Vec<(String, String)> {
     let mut todo = Vec::new();
     for e in deck_entries {
-        for param in Param::ALL {
+        for param in Param::ESSENTIAL {
             let key = midi::target_key(&Target { input: e.key.clone(), param });
             if !already.contains_key(&key) {
                 todo.push((format!("{} {}", e.label, param_label(param)), key));
@@ -545,9 +564,24 @@ pub fn wait_for_decks(terminal: &mut DefaultTerminal, wait: Duration) -> Result<
 
 /// The channels the live screen shows: every deck (always — see
 /// [`auto_connect`]) plus every hardware input that's been explicitly
-/// added (anything else waits behind `+`, see the module doc comment).
+/// added (anything else waits behind `+`, see the module doc comment),
+/// laid out as [`arrange`] has them.
 fn visible_channels(channels: &[Channel], routing: &Routing) -> Vec<Channel> {
-    channels.iter().filter(|c| c.group == Group::Deck || routing.output_of(&c.key).is_some()).cloned().collect()
+    arrange(channels.iter().filter(|c| c.group == Group::Deck || routing.output_of(&c.key).is_some()).cloned().collect())
+}
+
+/// The live screen's strips in the order a two-deck controller has
+/// them, matching the crossfader's sides: the odd-numbered decks on the
+/// left with deck 1 furthest left, the even-numbered ones on the right
+/// with deck 2 furthest right, and everything else (the sampler, the
+/// inputs) in the middle, in their own order.
+fn arrange(mut channels: Vec<Channel>) -> Vec<Channel> {
+    channels.sort_by_key(|c| match audio::deck_number(&c.key.0) {
+        Some(n) if n % 2 == 1 => (0, i32::from(n)),
+        Some(n) => (2, -i32::from(n)),
+        None => (1, 0),
+    });
+    channels
 }
 
 /// Splits a hardware input's full label (always `"{interface} · {rest}"`
@@ -601,18 +635,44 @@ fn common_suffix_len(labels: &[Vec<char>], prefix_len: usize) -> usize {
         .count()
 }
 
+/// A lone hardware input's label, with nothing to tell it apart from:
+/// its device's name, and which of its channels it is if the device has
+/// more than one pair ("UMC404HD 192k In 1"), but not "stereo" for a
+/// device that's just one pair, which says nothing. PipeWire's name for
+/// the card's profile ("… Analog Stereo") goes too: it names the card's
+/// setup, not the card.
+fn lone_input_label(label: &str) -> String {
+    let (name, suffix) = split_label(label);
+    let name = [" Analog ", " Digital "].iter().find_map(|profile| name.split_once(profile).map(|(n, _)| n)).unwrap_or(name);
+    match suffix {
+        "" | "stereo" => name.to_string(),
+        suffix => format!("{name} {}", shorten_suffix(suffix)),
+    }
+}
+
 /// Shortens every hardware input's label for the channel strip's narrow
 /// title down to whatever's actually different about it — the shared
 /// lead-in (interface name, rate, "·", "In") and shared tail ("(mono)",
 /// "(stereo)") get stripped from every one of them at once, whatever
 /// that leaves is the channel name. With only one hardware input to
-/// begin with, there's nothing to diff it against, so it falls back to
-/// just its own `" · "`-suffix instead. A deck's virtual sink is always
+/// begin with, there's nothing to diff it against, so it's named by its
+/// device instead (see [`lone_input_label`]). A deck's virtual sink is always
 /// a plain stereo pair, so its label is always "{name} · stereo" — the
 /// suffix never says anything the name doesn't already; drop it rather
 /// than diff it (a deck's name is already unique on its own).
 fn shorten_labels(channels: Vec<Channel>) -> Vec<Channel> {
-    let inputs: Vec<Vec<char>> = channels.iter().filter(|c| c.group == Group::Input).map(|c| c.label.chars().collect()).collect();
+    // A DJ controller's own input is simply "DJ Controller" — its device's
+    // name rarely fits — as long as there's just the one controller to
+    // call that. It's left out of the comparison below.
+    let controller = |ch: &Channel| ch.group == Group::Input && odj_core::midi_profiles::is_controller_card(split_label(&ch.label).0);
+    let controllers: HashSet<&str> = channels.iter().filter(|c| controller(c)).map(|c| c.key.0.as_str()).collect();
+    let rename_controller = controllers.len() == 1;
+    let is_named_controller = |ch: &Channel| rename_controller && controller(ch);
+    let inputs: Vec<Vec<char>> = channels
+        .iter()
+        .filter(|c| c.group == Group::Input && !is_named_controller(c))
+        .map(|c| c.label.chars().collect())
+        .collect();
     let prefix = common_prefix_len(&inputs);
     let suffix = common_suffix_len(&inputs, prefix);
 
@@ -622,11 +682,15 @@ fn shorten_labels(channels: Vec<Channel>) -> Vec<Channel> {
             if ch.group == Group::Deck {
                 return Channel { label: split_label(&ch.label).0.to_string(), ..ch };
             }
+            if is_named_controller(&ch) {
+                let label = match split_label(&ch.label).1 {
+                    "" | "stereo" => "DJ Controller".to_string(),
+                    suffix => format!("DJ Controller {}", shorten_suffix(suffix)),
+                };
+                return Channel { label, ..ch };
+            }
             let chars: Vec<char> = ch.label.chars().collect();
-            let label = if inputs.len() < 2 {
-                let suffix = shorten_suffix(split_label(&ch.label).1);
-                if suffix.is_empty() { ch.label.clone() } else { suffix }
-            } else {
+            let label = if inputs.len() < 2 { lone_input_label(&ch.label) } else {
                 let middle: String = chars[prefix..chars.len() - suffix].iter().collect();
                 let middle = middle.trim();
                 if middle.is_empty() { ch.label.clone() } else { middle.to_string() }
@@ -661,10 +725,10 @@ struct ChannelRow {
     /// deck's row, and [`draw_settings`] marks it with its own
     /// distinct, non-interactive indicator.
     present: bool,
-    /// This row's own 4 mapped CCs, High/Mid/Low/Volume (same order
+    /// This row's own mapped CCs, one per control (in the order
     /// [`control_param`] uses) — shown on the row's own 2nd line, so a
     /// mapping can be seen without drilling in to check one at a time.
-    midi: [Option<MidiKey>; 4],
+    midi: [Option<MidiKey>; CONTROLS],
 }
 
 /// Every currently detected [`Channel`], plus one more row for any
@@ -678,7 +742,7 @@ struct ChannelRow {
 /// label or availability to show, so [`phantom_channel`] derives
 /// what it can from the device key alone.
 fn build_channel_rows(channels: &[Channel], routing: &Routing, targets: &Targets) -> Vec<ChannelRow> {
-    let midi_for = |key: &DeviceKey| -> [Option<MidiKey>; 4] {
+    let midi_for = |key: &DeviceKey| -> [Option<MidiKey>; CONTROLS] {
         std::array::from_fn(|i| targets.cc_for(&midi::target_key(&Target { input: key.clone(), param: control_param(i) })))
     };
     let mut rows: Vec<ChannelRow> = channels
@@ -773,13 +837,13 @@ struct ParamRow {
 }
 
 /// A [`ChannelRow`]'s own 2nd line: its MIDI mapping summary,
-/// High/Mid/Low/Volume in that order (same as the channel strip itself
-/// reads, top to bottom, and the same order [`ChannelRow::midi`] is
-/// built in) — "—" for whichever of the 4 isn't mapped. A strip's knobs
+/// Trim/High/Mid/Low/Filter/Volume in that order (same as the channel
+/// strip itself reads, top to bottom, and the same order
+/// [`ChannelRow::midi`] is built in) — "—" for whichever isn't mapped. A strip's knobs
 /// usually all sit on one MIDI channel (one deck's section of a
 /// controller); then that channel is shown once up front rather than on
 /// every knob.
-fn midi_summary(midi: &[Option<MidiKey>; 4]) -> String {
+fn midi_summary(midi: &[Option<MidiKey>; CONTROLS]) -> String {
     let mut channels = midi.iter().flatten().map(|k| k.channel);
     let shared = channels.next().filter(|first| channels.all(|c| c == *first)).flatten();
     let cc = |cc: Option<MidiKey>| match (cc, shared) {
@@ -788,7 +852,8 @@ fn midi_summary(midi: &[Option<MidiKey>; 4]) -> String {
         (Some(k), None) => k.to_string(),
     };
     let prefix = shared.map_or("MIDI".to_string(), |ch| format!("MIDI ch{}", ch + 1));
-    format!("{prefix}  H:{}  M:{}  L:{}  V:{}", cc(midi[0]), cc(midi[1]), cc(midi[2]), cc(midi[3]))
+    let parts: Vec<String> = ["T", "H", "M", "L", "F", "V"].iter().zip(midi).map(|(label, &k)| format!("{label}:{}", cc(k))).collect();
+    format!("{prefix}  {}", parts.join("  "))
 }
 
 fn build_param_rows(key: &DeviceKey, targets: &Targets) -> Vec<ParamRow> {
@@ -823,13 +888,19 @@ fn build_controller_mapping_rows(channel_rows: &[ChannelRow], saved: &HashMap<St
         let label = phantom_channel(&k).1;
         (k, label)
     }));
-    keys.into_iter()
-        .flat_map(|(key, label)| {
+    // The crossfader first: it's the controller's, not any channel's.
+    let crossfader = ParamRow {
+        cc: saved.get(midi::CROSSFADER).copied(),
+        label: "Crossfader".to_string(),
+        target: midi::CROSSFADER.to_string(),
+    };
+    std::iter::once(crossfader)
+        .chain(keys.into_iter().flat_map(|(key, label)| {
             (0..CONTROLS).map(control_param).map(move |param| {
                 let target = midi::target_key(&Target { input: key.clone(), param });
                 ParamRow { cc: saved.get(&target).copied(), label: format!("{label} {}", param_label(param)), target }
             })
-        })
+        }))
         .collect()
 }
 
@@ -937,6 +1008,7 @@ pub fn run(
     // See `set_status`/`status_text` for how long this actually stays
     // shown for.
     let mut status: Option<(String, Instant)> = None;
+    let mut meters = crate::meters::Meters::default();
 
     loop {
         let in_entries = devices_in.entries();
@@ -970,6 +1042,11 @@ pub fn run(
             AUTO_CONNECT_RETRY,
             &mut status,
         );
+
+        meters.update(controller.as_deref(), &routing.lock().unwrap_or_else(|e| e.into_inner()));
+        // A controller's meters need a quicker refresh than the screen
+        // does to move smoothly.
+        let tick = Duration::from_millis(if meters.is_open() { 40 } else { 100 });
 
         if settings_open {
             let out_entries = devices_out.entries();
@@ -1031,7 +1108,7 @@ pub fn run(
                     status_text(&status),
                 );
             })?;
-            if event::poll(Duration::from_millis(100))? {
+            if event::poll(tick)? {
                 let Event::Key(k) = event::read()? else { continue };
                 if k.kind == KeyEventKind::Release {
                     continue;
@@ -1235,7 +1312,7 @@ pub fn run(
                 }
             })?;
 
-            if event::poll(Duration::from_millis(100))? {
+            if event::poll(tick)? {
                 let Event::Key(k) = event::read()? else { continue };
                 if k.kind == KeyEventKind::Release {
                     // Only `←`/`→` care about a real release — every
@@ -1360,7 +1437,7 @@ pub fn run(
             }
         })?;
 
-        if event::poll(Duration::from_millis(100))? {
+        if event::poll(tick)? {
             let Event::Key(k) = event::read()? else { continue };
             if k.kind == KeyEventKind::Release {
                 continue;
@@ -1407,6 +1484,17 @@ pub fn run(
                 // literal `+`, others as plain `=` with a Shift
                 // modifier we don't bother checking — accepting either
                 // avoids depending on which.
+                KeyCode::Char(c @ ('[' | ']' | '{' | '}')) => {
+                    // `{`/`}` are what some terminals report for
+                    // Shift+`[`/`]`.
+                    let shift = k.modifiers.contains(KeyModifiers::SHIFT) || matches!(c, '{' | '}');
+                    let step = if shift { CROSSFADER_STEP * 4.0 } else { CROSSFADER_STEP };
+                    let sign = if matches!(c, ']' | '}') { 1.0 } else { -1.0 };
+                    let mut r = routing.lock().unwrap_or_else(|e| e.into_inner());
+                    let x = r.crossfader();
+                    r.set_crossfader(x + sign * step);
+                }
+                KeyCode::Char('\\') => routing.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(0.5),
                 KeyCode::Char('+' | '=' | '-') if !channels.is_empty() => {
                     let param = control_param(selected_control);
                     let forward = matches!(k.code, KeyCode::Char('+' | '='));
@@ -1462,8 +1550,16 @@ fn draw_mixer(
         ]);
         f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), main_area);
     } else {
-        let constraints: Vec<Constraint> = channels.iter().map(|_| Constraint::Length(STRIP_WIDTH)).collect();
-        let strips = Layout::horizontal(constraints).split(main_area);
+        // The crossfader, under the strips, once there's a deck for it to
+        // fade.
+        let has_decks = channels.iter().any(|ch| ch.group == Group::Deck && audio::deck_number(&ch.key.0).is_some());
+        let [strips_area, crossfader_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(u16::from(has_decks))]).areas(main_area);
+        if has_decks {
+            let line = crossfader_line(routing.crossfader());
+            f.render_widget(Paragraph::new(line.clone()), centred_on(crossfader_area, line.width() as u16));
+        }
+        let strips = strip_areas(strips_area, channels);
         for (i, (ch, strip_area)) in channels.iter().zip(strips.iter()).enumerate() {
             let control = (i == selected_channel).then_some(selected_control);
             draw_channel(f, *strip_area, ch, i == selected_channel, control, routing);
@@ -1507,6 +1603,65 @@ fn draw_mixer(
     draw_status_popup(f, status);
 }
 
+/// Where each of `channels` (in [`arrange`]'s order) is drawn in
+/// `area`: the odd-numbered decks against the left edge, the
+/// even-numbered ones against the right edge, the rest centred between
+/// them — as on a two-deck controller, deck 1 on the far left and deck
+/// 2 on the far right. Side by side from the left if they don't all fit.
+fn strip_areas(area: Rect, channels: &[Channel]) -> Vec<Rect> {
+    let side = |c: &Channel| match audio::deck_number(&c.key.0) {
+        Some(n) if n % 2 == 1 => 0,
+        Some(_) => 2,
+        None => 1,
+    };
+    let count = |s| channels.iter().filter(|c| side(c) == s).count() as u16;
+    let width = |s| count(s) * STRIP_WIDTH;
+    if width(0) + width(1) + width(2) > area.width {
+        let constraints: Vec<Constraint> = channels.iter().map(|_| Constraint::Length(STRIP_WIDTH)).collect();
+        return Layout::horizontal(constraints).split(area).to_vec();
+    }
+    // The middle ones centred on the screen (the same column as the
+    // crossfader's centre, see `centred_on`), unless that would run into
+    // a side's decks.
+    let right = area.x + area.width - width(2);
+    let middle = centred_on(area, width(1)).x.clamp(area.x + width(0), right - width(1));
+    let mut next = [area.x, middle, right];
+    channels
+        .iter()
+        .map(|c| {
+            let s = side(c);
+            let x = next[s];
+            next[s] += STRIP_WIDTH;
+            Rect { x, width: STRIP_WIDTH, ..area }
+        })
+        .collect()
+}
+
+/// `width` cells of `area`, centred: a whole-cell centre at column
+/// `area.width / 2` for an odd `width`, which is where both the
+/// crossfader's middle and a lone middle strip's (see [`strip_areas`])
+/// land, so they line up.
+fn centred_on(area: Rect, width: u16) -> Rect {
+    let width = width.min(area.width);
+    Rect { x: area.x + area.width / 2 - width / 2, width, ..area }
+}
+
+/// The crossfader at `x` (`0.0..=1.0`): a track between the two sides
+/// with a handle where it is, the middle marked — the labels either
+/// side the same width, so the middle is the line's own middle.
+fn crossfader_line(x: f32) -> Line<'static> {
+    const WIDTH: usize = 31;
+    let at = (x.clamp(0.0, 1.0) * (WIDTH - 1) as f32).round() as usize;
+    let track: String = (0..WIDTH)
+        .map(|i| if i == at { '█' } else if i == WIDTH / 2 { '┼' } else { '─' })
+        .collect();
+    Line::from(vec![
+        Span::styled(" odd decks A ", Style::new().fg(DIM)),
+        Span::styled(track, Style::new().fg(Color::White)),
+        Span::styled(" B even decks", Style::new().fg(DIM)),
+    ])
+}
+
 fn draw_channel(f: &mut Frame, area: Rect, ch: &Channel, selected: bool, active_control: Option<usize>, routing: &Routing) {
     let name_color = if !ch.available { Color::Red } else if selected { AMBER } else { DIM };
     // -2 for the block's own corners, another -2 for the padding space
@@ -1538,17 +1693,26 @@ fn draw_channel(f: &mut Frame, area: Rect, ch: &Channel, selected: bool, active_
     // Each EQ band as a small horizontal slider rather than a bare dB
     // number: see `eq_bar`. The label alone carries the selection
     // highlight; the bar's fill turns amber too while selected.
-    let eq_width = (fader_area.width as usize).saturating_sub(3);
-    let eq_line = |label: &str, value: Option<f32>, i: usize| {
-        let mut spans = vec![Span::styled(label.to_string(), row_style(i)), Span::raw(" ")];
+    let eq_width = (fader_area.width as usize).saturating_sub(ROW_LABEL_WIDTH + 1);
+    let label = |text: &str, i: usize| Span::styled(format!("{text:<ROW_LABEL_WIDTH$}"), row_style(i));
+    let eq_line = |text: &str, value: Option<f32>, i: usize| {
+        let mut spans = vec![label(text, i), Span::raw(" ")];
         spans.extend(eq_bar(value, eq_width, active_control == Some(i)));
         Line::from(spans)
     };
 
+    let centred_line = |text: &str, param: Param, i: usize| {
+        let mut spans = vec![label(text, i), Span::raw(" ")];
+        spans.extend(centred_bar(routing.get_param(&ch.key, param), param.range(), eq_width, active_control == Some(i)));
+        Line::from(spans)
+    };
+
     let mut lines = vec![
-        eq_line("Hi", routing.get_param(&ch.key, Param::High), 0),
-        eq_line("Mi", routing.get_param(&ch.key, Param::Mid), 1),
-        eq_line("Lo", routing.get_param(&ch.key, Param::Low), 2),
+        centred_line("Trim", Param::Trim, 0),
+        eq_line("High", routing.get_param(&ch.key, Param::High), 1),
+        eq_line("Mid", routing.get_param(&ch.key, Param::Mid), 2),
+        eq_line("Low", routing.get_param(&ch.key, Param::Low), 3),
+        centred_line("Φ", Param::Filter, 4),
         Line::from(""),
     ];
     // How many of `lines`' rows are header rows, not yet the fader/meter
@@ -1566,11 +1730,11 @@ fn draw_channel(f: &mut Frame, area: Rect, ch: &Channel, selected: bool, active_
     for row in 0..fader_rows {
         let is_filled = row >= fader_rows.saturating_sub(filled);
         let bar = if is_filled { "▓▓▓▓▓" } else { "░░░░░" };
-        let color = if active_control == Some(3) { AMBER } else if volume.is_some() { Color::White } else { DIM };
+        let color = if active_control == Some(VOLUME_ROW) { AMBER } else if volume.is_some() { Color::White } else { DIM };
         lines.push(Line::from(Span::styled(bar, Style::new().fg(color))).alignment(Alignment::Center));
     }
     let vol_label = volume.map_or("—".to_string(), |v| format!("{:.0}%", v * 100.0));
-    lines.push(Line::from(Span::styled(vol_label, row_style(3))).alignment(Alignment::Center));
+    lines.push(Line::from(Span::styled(vol_label, row_style(VOLUME_ROW))).alignment(Alignment::Center));
 
     f.render_widget(Paragraph::new(lines), fader_area);
 
@@ -1593,15 +1757,29 @@ fn draw_channel(f: &mut Frame, area: Rect, ch: &Channel, selected: bool, active_
 /// 0 dB (flat), filled from that tick out to `value` — leftward for a
 /// cut, rightward for a boost — so how far a band is off flat, and in
 /// which direction, reads at a glance. The range is lopsided (-26..+6),
-/// so the tick sits well right of center, same as on a real DJ mixer's
-/// kill-capable EQ knob. All dim with no fill when `value` is `None`.
+/// but the tick sits in the middle, as a DJ mixer's EQ knob has its
+/// flat detent there: the left half covers the cut, the right half the
+/// boost, so the bar matches the knob (see `Param::knob_value`). All dim
+/// with no fill when `value` is `None`.
 fn eq_bar(value: Option<f32>, width: usize, selected: bool) -> Vec<Span<'static>> {
     use odj_core::filter::{MAX_DB, MIN_DB};
+    centred_bar(value, (MIN_DB, 0.0, MAX_DB), width, selected)
+}
+
+/// [`eq_bar`]'s slider for any control with a neutral point inside its
+/// range (`(min, neutral, max)`, see `Param::range`): the tick in the
+/// middle at neutral, each half covering its own side of the range,
+/// filled from the tick out to `value`.
+fn centred_bar(value: Option<f32>, (min, neutral, max): (f32, f32, f32), width: usize, selected: bool) -> Vec<Span<'static>> {
     if width == 0 {
         return Vec::new();
     }
-    let pos = |db: f32| (((db - MIN_DB) / (MAX_DB - MIN_DB)).clamp(0.0, 1.0) * (width - 1) as f32).round() as usize;
-    let zero = pos(0.0);
+    let half = (width - 1) as f32 / 2.0;
+    let pos = |v: f32| {
+        let t = if v < neutral { -((neutral - v) / (neutral - min)) } else { (v - neutral) / (max - neutral) };
+        (half + t.clamp(-1.0, 1.0) * half).round() as usize
+    };
+    let zero = pos(neutral);
     let fill = if selected { AMBER } else { Color::White };
     (0..width)
         .map(|i| {
@@ -2257,11 +2435,11 @@ mod tests {
     }
 
     #[test]
-    fn unmapped_targets_covers_every_decks_4_params() {
+    fn unmapped_targets_covers_every_decks_4_essential_params() {
         let decks = [entry("odj-deck-1", "Deck 1")];
         let todo = unmapped_targets(&decks, &HashMap::new());
-        assert_eq!(todo.len(), 4);
-        for param in Param::ALL {
+        assert_eq!(todo.len(), 4, "Volume and EQ: not every controller has Trim and Filter");
+        for param in Param::ESSENTIAL {
             let key = midi::target_key(&Target { input: decks[0].key.clone(), param });
             assert!(todo.iter().any(|(_, t)| *t == key));
         }
@@ -2302,6 +2480,40 @@ mod tests {
         let visible = visible_channels(&channels, &routing);
         assert_eq!(visible.len(), 1, "the un-added input is hidden, the deck isn't");
         assert_eq!(visible[0].group, Group::Deck);
+    }
+
+    #[test]
+    fn strips_go_deck_1_left_deck_2_right_and_the_rest_between() {
+        let channels = vec![
+            deck_channel("odj-deck-1", "Deck 1"),
+            deck_channel("odj-deck-2", "Deck 2"),
+            deck_channel("odj-sampler", "Sampler"),
+            input_channel("mic", "Mic"),
+            deck_channel("odj-deck-3", "Deck 3"),
+            input_channel("aux", "Aux"),
+            deck_channel("odj-deck-4", "Deck 4"),
+        ];
+        let labels: Vec<String> = arrange(channels).into_iter().map(|c| c.label).collect();
+        assert_eq!(labels, ["Deck 1", "Deck 3", "Sampler", "Mic", "Aux", "Deck 4", "Deck 2"]);
+    }
+
+    #[test]
+    fn deck_1_sits_on_the_left_edge_deck_2_on_the_right_the_rest_centred() {
+        let channels = arrange(vec![deck_channel("odj-deck-2", "Deck 2"), deck_channel("odj-sampler", "Sampler"), deck_channel("odj-deck-1", "Deck 1")]);
+        let w = STRIP_WIDTH;
+        let xs: Vec<u16> = strip_areas(Rect::new(0, 0, 10 * w, 20), &channels).iter().map(|r| r.x).collect();
+        assert_eq!(xs, [0, 5 * w - w / 2, 9 * w], "Deck 1, Sampler centred, Deck 2");
+
+        let area = Rect::new(0, 0, 10 * w + 1, 20);
+        let sampler = strip_areas(area, &channels)[1];
+        let line = crossfader_line(0.0);
+        let fader = centred_on(area, line.width() as u16);
+        let middle_of = |text: &str, x: u16| x + text.chars().position(|c| c == '┼').unwrap() as u16;
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(sampler.x + w / 2, middle_of(&text, fader.x), "the sampler's middle is the crossfader's");
+
+        let xs: Vec<u16> = strip_areas(Rect::new(0, 0, 2 * w, 20), &channels).iter().map(|r| r.x).collect();
+        assert!(xs[0] == 0 && xs[0] < xs[1] && xs[1] < xs[2], "too narrow: side by side from the left, squeezed as before: {xs:?}");
     }
 
     #[test]
@@ -2402,10 +2614,51 @@ mod tests {
     }
 
     #[test]
-    fn shorten_labels_uses_the_suffix_for_a_lone_input_with_nothing_to_diff() {
-        let channels = vec![input_channel("mic", "UMC404HD 192k · In 1 (mono)")];
-        let short = shorten_labels(channels);
-        assert_eq!(short[0].label, "In 1");
+    fn eq_bars_have_flat_in_the_middle_like_the_knob() {
+        use odj_core::filter::{MAX_DB, MIN_DB};
+        let tick = |value: Option<f32>| {
+            let spans = eq_bar(value, 11, false);
+            let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            (text.chars().position(|c| c == '┼').unwrap(), text)
+        };
+        assert_eq!(tick(None).0, 5, "flat is the middle, though the EQ cuts further than it boosts");
+        let (_, kill) = tick(Some(MIN_DB));
+        assert!(kill.starts_with("━━━━━┼"), "a full cut fills the left half: {kill}");
+        let (_, boost) = tick(Some(MAX_DB));
+        assert!(boost.ends_with("┼━━━━━"), "a full boost fills the right half: {boost}");
+        let (_, half_cut) = tick(Some(MIN_DB / 2.0));
+        assert!(half_cut.starts_with("──━━━┼") || half_cut.starts_with("───━━┼"), "half the cut, half the left: {half_cut}");
+    }
+
+    #[test]
+    fn a_dj_controllers_input_is_called_dj_controller() {
+        let inpulse = || input_channel("inpulse", "DJControl Inpulse 500 Analog Stereo · stereo");
+        let short = shorten_labels(vec![inpulse()]);
+        assert_eq!(short[0].label, "DJ Controller");
+
+        // Alongside an interface's inputs, which are still told apart
+        // among themselves.
+        let short = shorten_labels(vec![
+            input_channel("umc-1", "UMC404HD 192k · In 1 (mono)"),
+            inpulse(),
+            input_channel("umc-2", "UMC404HD 192k · In 2 (mono)"),
+        ]);
+        let labels: Vec<&str> = short.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["1", "DJ Controller", "2"]);
+
+        // Two controllers: "DJ Controller" wouldn't say which.
+        let short = shorten_labels(vec![inpulse(), input_channel("inpulse-2", "DJControl Inpulse 500 Analog Stereo 2 · stereo")]);
+        assert!(short.iter().all(|c| c.label != "DJ Controller"), "{:?}", short.iter().map(|c| &c.label).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn shorten_labels_names_a_lone_input_by_its_device() {
+        let short = shorten_labels(vec![input_channel("mic", "UMC404HD 192k · In 1 (mono)")]);
+        assert_eq!(short[0].label, "UMC404HD 192k In 1", "which of the device's channels, too");
+        let short = shorten_labels(vec![input_channel("scarlett", "Scarlett 2i2 USB Analog Stereo · stereo")]);
+        assert_eq!(short[0].label, "Scarlett 2i2 USB", "not \"Stereo\"");
+        let short = shorten_labels(vec![input_channel("laptop", "Built-in Audio Analog Stereo · left only (mono)")]);
+        assert_eq!(short[0].label, "Built-in Audio Left");
     }
 
     #[test]
@@ -2513,17 +2766,29 @@ mod tests {
         targets.bind(cc(9), volume);
 
         let rows = build_channel_rows(&channels, &routing, &targets);
-        assert_eq!(rows[0].midi, [Some(cc(2)), None, None, Some(cc(9))], "High/Mid/Low/Volume, in that order");
+        assert_eq!(rows[0].midi, [None, Some(cc(2)), None, None, None, Some(cc(9))], "Trim/High/Mid/Low/Filter/Volume, in that order");
     }
 
     #[test]
     fn midi_summary_marks_an_unmapped_param_with_a_dash() {
-        assert_eq!(midi_summary(&[Some(cc(2)), None, None, Some(cc(9))]), "MIDI ch2  H:2  M:—  L:—  V:9", "one shared channel, shown once");
-        assert_eq!(midi_summary(&[None, None, None, None]), "MIDI  H:—  M:—  L:—  V:—");
+        assert_eq!(
+            midi_summary(&[Some(cc(5)), Some(cc(2)), None, None, None, Some(cc(9))]),
+            "MIDI ch2  T:5  H:2  M:—  L:—  F:—  V:9",
+            "one shared channel, shown once"
+        );
+        assert_eq!(midi_summary(&[None; CONTROLS]), "MIDI  T:—  H:—  M:—  L:—  F:—  V:—");
         let other = MidiKey::from_message(0xB4, 3);
-        assert_eq!(midi_summary(&[Some(cc(2)), Some(other), None, None]), "MIDI  H:2 ch2  M:3 ch5  L:—  V:—", "mixed: per knob");
+        assert_eq!(
+            midi_summary(&[None, Some(cc(2)), Some(other), None, None, None]),
+            "MIDI  T:—  H:2 ch2  M:3 ch5  L:—  F:—  V:—",
+            "mixed: per knob"
+        );
         let legacy = MidiKey::any_channel(7);
-        assert_eq!(midi_summary(&[Some(legacy), None, None, None]), "MIDI  H:7  M:—  L:—  V:—", "pre-channel mappings read as before");
+        assert_eq!(
+            midi_summary(&[None, Some(legacy), None, None, None, None]),
+            "MIDI  T:—  H:7  M:—  L:—  F:—  V:—",
+            "pre-channel mappings read as before"
+        );
     }
 
     #[test]
@@ -2534,27 +2799,29 @@ mod tests {
         // A deck that isn't running, mapped only on this (not-in-use)
         // controller — the live `Targets` above know nothing about it.
         let gone_volume = midi::target_key(&Target { input: entry("odj-deck-2", "Deck 2").key, param: Param::Volume });
-        let saved = HashMap::from([(deck_low.clone(), cc(7)), (gone_volume.clone(), cc(9))]);
+        let saved = HashMap::from([(deck_low.clone(), cc(7)), (gone_volume.clone(), cc(9)), (midi::CROSSFADER.to_string(), cc(0))]);
 
         let mapping = build_controller_mapping_rows(&rows, &saved);
-        assert_eq!(mapping.len(), 8, "4 params each for Deck 1 and the phantom Deck 2");
-        assert_eq!(mapping[0].label, "Deck 1 High", "strip order, top to bottom");
+        assert_eq!(mapping.len(), 13, "the crossfader, and 6 params each for Deck 1 and the phantom Deck 2");
+        assert_eq!(mapping[0].label, "Crossfader");
+        assert_eq!(mapping[0].cc, Some(cc(0)));
+        assert_eq!(mapping[1].label, "Deck 1 Trim", "strip order, top to bottom");
         assert!(mapping.iter().any(|r| r.label == "Deck 1 Low" && r.target == deck_low && r.cc == Some(cc(7))));
         assert!(mapping.iter().any(|r| r.label == "Deck 2 Volume" && r.target == gone_volume && r.cc == Some(cc(9))));
-        assert_eq!(mapping.iter().filter(|r| r.cc.is_none()).count(), 6);
+        assert_eq!(mapping.iter().filter(|r| r.cc.is_none()).count(), 10);
     }
 
     #[test]
-    fn build_param_rows_covers_a_single_channels_4_params() {
+    fn build_param_rows_covers_a_single_channels_6_params() {
         let key = entry("mic", "Mic").key;
         let targets = Targets::default();
         let bound = midi::target_key(&Target { input: key.clone(), param: Param::Low });
         targets.bind(cc(5), bound.clone());
 
         let rows = build_param_rows(&key, &targets);
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 6);
         assert!(rows.iter().any(|r| r.label == "Low" && r.target == bound && r.cc == Some(cc(5))));
-        assert_eq!(rows.iter().filter(|r| r.cc.is_none()).count(), 3);
+        assert_eq!(rows.iter().filter(|r| r.cc.is_none()).count(), 5);
     }
 
     #[test]
@@ -2565,11 +2832,10 @@ mod tests {
     }
 
     #[test]
-    fn control_param_covers_all_4_controls_in_display_order() {
-        assert_eq!(control_param(0), Param::High);
-        assert_eq!(control_param(1), Param::Mid);
-        assert_eq!(control_param(2), Param::Low);
-        assert_eq!(control_param(3), Param::Volume);
+    fn control_param_covers_all_6_controls_in_display_order() {
+        let order: Vec<Param> = (0..CONTROLS).map(control_param).collect();
+        assert_eq!(order, [Param::Trim, Param::High, Param::Mid, Param::Low, Param::Filter, Param::Volume]);
+        assert_eq!(control_param(VOLUME_ROW), Param::Volume);
     }
 
     #[test]

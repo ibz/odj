@@ -342,6 +342,8 @@ pub struct App {
     /// The MIDI pad controller and Settings' MIDI tab — see
     /// `odj_core::pad_midi`. Pads trigger exactly like key presses.
     pub midi: PadMidi,
+    /// The pads' controller's lights, if it has any.
+    pad_lights: Option<crate::midi::PadLights>,
     /// Gate pads held without key-release events, and when they time out.
     holds: [Option<Instant>; PADS],
     pub memory: MemoryUse,
@@ -386,6 +388,7 @@ impl App {
             key_release,
             output,
             midi,
+            pad_lights: None,
             holds: [None; PADS],
             memory: MemoryUse { process: None, system: system_memory() },
             memory_at: None,
@@ -1179,6 +1182,11 @@ impl App {
         if self.memory_at.is_none_or(|t| now - t >= MEMORY_REFRESH) {
             self.memory.process = process_memory();
             self.memory_at = Some(now);
+        }
+        crate::midi::PadLights::follow(&mut self.pad_lights, self.midi.device.as_deref());
+        if let Some(lights) = &mut self.pad_lights {
+            let snap = self.sampler.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+            lights.show(&snap);
         }
     }
 

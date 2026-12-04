@@ -193,6 +193,15 @@ pub struct Settings {
     /// what's mapped on one with another. odj-mixer.
     #[serde(default)]
     pub mixer_midi_controllers: HashMap<String, HashMap<String, MidiKey>>,
+    /// How much of a controller's built-in mixer mappings (see
+    /// `odj_core::midi_profiles::MIXER_PROFILE_VERSION`) odj-mixer has
+    /// already given it, by stable name: what's been given since is
+    /// then the user's to change or clear, and isn't given again. A
+    /// controller missing here is given everything, or just what's new
+    /// since version 1 if it already has mappings (from before this was
+    /// recorded). odj-mixer.
+    #[serde(default)]
+    pub mixer_midi_profile_versions: HashMap<String, u32>,
     /// The controller odj-mixer used last, by the same stable name
     /// `mixer_midi_controllers` is keyed by — if it, or any other
     /// known controller, is still plugged in at startup, it's used
@@ -205,11 +214,16 @@ pub struct Settings {
     /// since every running deck would otherwise grab the same device and
     /// all jump together on one pad press. odj-player.
     pub player_midi_last: HashMap<u8, String>,
-    /// Each pad's learned MIDI note, per device, same shape as
-    /// `sampler_midi_controllers` — shared by every deck (how a device
-    /// numbers its pads doesn't depend on which deck uses it). A pad
-    /// calls the memory point with its own number. odj-player.
+    /// Legacy: each pad's learned MIDI note, per device, shared by every
+    /// deck — from before a two-deck controller (one device, a separate
+    /// set of pads per deck) needed each deck's own. Only read now, to
+    /// seed a deck with no `player_midi_deck_controllers` entry yet.
+    /// odj-player.
     pub player_midi_controllers: HashMap<String, HashMap<usize, MidiKey>>,
+    /// Each pad's learned MIDI note, per deck number, then per device,
+    /// same shape as `sampler_midi_controllers` within a deck. A pad calls
+    /// the memory point with its own number. odj-player.
+    pub player_midi_deck_controllers: HashMap<u8, HashMap<String, HashMap<usize, MidiKey>>>,
     /// Hardware inputs added to the mix, by their stable device key (see
     /// `odj_mixer::devices::device_key_string` — not a display label,
     /// which can change) — restored at startup so a previous session's
@@ -297,9 +311,11 @@ impl Default for Settings {
             sampler_midi_last: None,
             sampler_midi_controllers: HashMap::new(),
             mixer_midi_controllers: HashMap::new(),
+            mixer_midi_profile_versions: HashMap::new(),
             mixer_midi_last: None,
             player_midi_last: HashMap::new(),
             player_midi_controllers: HashMap::new(),
+            player_midi_deck_controllers: HashMap::new(),
             mixer_active_inputs: HashSet::new(),
             mixer_output: None,
             mixer_buffer_frames: DEFAULT_MIXER_BUFFER_FRAMES,

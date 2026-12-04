@@ -13,7 +13,7 @@ use odj_core::track::{Track, WAVE_RATE, WaveBin};
 use odj_core::tui::{AMBER, DIM, PAGE_HINT, Page, centered, draw_help, hinted_box, key_hint, tab_span};
 
 use crate::app::{App, AudioRoute, SettingsTab};
-use crate::engine::{CD_FRAMES, Lane, Snapshot, SyncView};
+use crate::engine::{CD_FRAMES, Lane, LoopEdge, Snapshot, SyncView};
 use crate::video;
 
 const CUE_COLOR: Color = Color::Rgb(255, 140, 0);
@@ -84,7 +84,9 @@ pub fn draw(f: &mut Frame, app: &App, s: &Snapshot) {
     f.render_widget(overview_block, overview);
     let zoom_main = zoom_inner;
     if let Some(track) = &s.track {
-        let now = s.pos / track.sample_rate as f64;
+        let sr = track.sample_rate as f64;
+        let loop_points = s.loop_in.zip(s.loop_out).filter(|_| s.looping).map(|(a, b)| (a / sr, b / sr));
+        let (zoom_start, zoom_end) = zoom_window(s.pos / sr, loop_points);
         let wave_inner = match app.video.as_ref().and_then(|v| v.frame.as_ref()) {
             Some(frame) => {
                 // Sized from the available height, not a fixed width: the
@@ -102,7 +104,7 @@ pub fn draw(f: &mut Frame, app: &App, s: &Snapshot) {
             None => zoom_main,
         };
         f.render_widget(
-            Wave { track, s, start: now - ZOOM_SPAN / 2.0, end: now + ZOOM_SPAN / 2.0, dim_played: false, beats: s.show_grid, lanes: true },
+            Wave { track, s, start: zoom_start, end: zoom_end, dim_played: false, beats: s.show_grid, lanes: true },
             wave_inner,
         );
         f.render_widget(
@@ -497,8 +499,9 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App, s: &Snapshot) {
     spans.push(Span::raw("  "));
     let loop_style = if s.looping { Style::new().fg(Color::Black).bg(Color::Green).bold() } else { Style::new().fg(DIM) };
     spans.push(Span::styled(" LOOP ", loop_style));
-    if s.loop_adjust {
-        spans.push(Span::styled(" OUT ADJ ", Style::new().fg(Color::Black).bg(Color::Yellow).bold()));
+    if let Some(edge) = s.loop_adjust {
+        let label = if edge == LoopEdge::In { " IN ADJ " } else { " OUT ADJ " };
+        spans.push(Span::styled(label, Style::new().fg(Color::Black).bg(Color::Yellow).bold()));
     }
     if let Some(beats) = s.roll {
         spans.push(Span::styled(format!(" ROLL {} ", fmt_beats(beats)), Style::new().fg(Color::Black).bg(SLIP_COLOR).bold()));
@@ -600,10 +603,13 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App, s: &Snapshot) {
     // see `PLAYING_GLOBAL_HINTS`) always fully visible, pinned right.
     let left = if app.hot_rec {
         hints_line(&[("1 2 3", "set hot cue"), ("I/O", "as a loop"), ("E", "exit")])
-    } else if s.loop_adjust {
-        hints_line(&[(",/.", "move out point"), ("O", "finish")])
+    } else if let Some(edge) = s.loop_adjust {
+        match edge {
+            LoopEdge::In => hints_line(&[(",/.", "move in point"), ("O", "move out point"), ("I", "finish")]),
+            LoopEdge::Out => hints_line(&[(",/.", "move out point"), ("I", "move in point"), ("O", "finish")]),
+        }
     } else if s.looping {
-        hints_line(&[("L", "exit loop"), ("O", "adjust loop"), ("[ / ]", "halve/double")])
+        hints_line(&[("L", "exit loop"), ("I/O", "adjust start/end"), ("[ / ]", "halve/double")])
     } else {
         let hot_cue = if s.hot.iter().any(Option::is_some) { "1 2 3" } else { "E" };
         hints_line(&[
@@ -1067,7 +1073,7 @@ pub const HELP: &[Page] = &[
         "Loops",
         &[
             ("I / O / P", "Loop in / Loop out / Reloop-Exit (back into whatever loop you're at or just left)"),
-            ("O while looping", "Loop out adjust: , / . move the out point (Shift: ×10), O to finish"),
+            ("I / O while looping", "Loop in / out adjust: , / . or the jog wheel move that point (Shift: ×10), I / O again to finish"),
             ("R while looping", "Play the loop backwards, R again for forwards"),
             ("L", "Auto loop of the loop size / exit the loop"),
             ("Shift+P", "Jump to the start of the loop you're in — or, not looping, back to the auto loop (I/O/L), even after visiting another memory"),
@@ -1106,6 +1112,24 @@ pub const HELP: &[Page] = &[
 ];
 
 /// A waveform over a time window, with markers, loop region and playhead.
+/// Of all the loop, at most this much of the zoomed waveform: a loop
+/// up to this long holds the view still, with room around it to see
+/// both ends.
+const ZOOM_LOOP_FILL: f64 = 0.9;
+
+/// The seconds the zoomed waveform shows, from `now` and the loop
+/// playing, if any (its start and end, in seconds): centred on the
+/// playhead, scrolling with it — except while a loop that fits plays,
+/// when it holds still, centred on the loop, the playhead moving across
+/// it instead.
+fn zoom_window(now: f64, looping: Option<(f64, f64)>) -> (f64, f64) {
+    let centre = match looping {
+        Some((a, b)) if b - a <= ZOOM_SPAN * ZOOM_LOOP_FILL => (a + b) / 2.0,
+        _ => now,
+    };
+    (centre - ZOOM_SPAN / 2.0, centre + ZOOM_SPAN / 2.0)
+}
+
 struct Wave<'a> {
     track: &'a Track,
     s: &'a Snapshot,
@@ -1400,6 +1424,14 @@ fn fmt_beats(n: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_zoomed_wave_holds_still_on_a_loop_that_fits() {
+        assert_eq!(zoom_window(30.0, None), (26.0, 34.0), "not looping: it follows the playhead");
+        assert_eq!(zoom_window(30.0, Some((29.0, 31.0))), (26.0, 34.0), "a loop: centred on it");
+        assert_eq!(zoom_window(30.9, Some((29.0, 31.0))), (26.0, 34.0), "and it stays put while the loop plays");
+        assert_eq!(zoom_window(30.0, Some((28.0, 38.0))), (26.0, 34.0), "too long a loop: it scrolls as usual");
+    }
     use odj_core::link::Packet;
 
     #[test]

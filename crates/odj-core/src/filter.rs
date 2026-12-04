@@ -178,6 +178,88 @@ impl ThreeBandEq {
     }
 }
 
+/// Low-pass coefficients (unnormalized).
+fn low_pass(rate: f64, f0: f64, q: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let w0 = 2.0 * PI * f0 / rate;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let alpha = sin_w0 / (2.0 * q);
+    let b1 = 1.0 - cos_w0;
+    (b1 / 2.0, b1, b1 / 2.0, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha)
+}
+
+/// High-pass coefficients (unnormalized).
+fn high_pass(rate: f64, f0: f64, q: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let w0 = 2.0 * PI * f0 / rate;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let alpha = sin_w0 / (2.0 * q);
+    let b1 = 1.0 + cos_w0;
+    (b1 / 2.0, -b1, b1 / 2.0, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha)
+}
+
+/// How far from the middle a [`SweepFilter`] can be and still be off — a
+/// knob's centre detent doesn't always land exactly on it.
+const SWEEP_DEAD_ZONE: f32 = 0.03;
+/// The low-pass's cutoff turned all the way left, and the high-pass's
+/// turned all the way right, in Hz; each sweeps there logarithmically
+/// from the edge of hearing.
+const SWEEP_LOW_PASS_HZ: f64 = 80.0;
+const SWEEP_HIGH_PASS_HZ: f64 = 8000.0;
+/// A touch of resonance at the cutoff, as a DJ mixer's filter has.
+const SWEEP_Q: f64 = 1.0;
+
+/// A DJ mixer's one-knob filter: `-1..0` low-passes, more the further
+/// left, `0..1` high-passes, more the further right, and the middle
+/// leaves the sound alone.
+pub struct SweepFilter {
+    rate: u32,
+    amount: f32,
+    stages: [Biquad; 2],
+}
+
+impl SweepFilter {
+    pub fn new(rate: u32) -> Self {
+        Self { rate, amount: 0.0, stages: Default::default() }
+    }
+
+    pub fn amount(&self) -> f32 {
+        self.amount
+    }
+
+    pub fn set_amount(&mut self, amount: f32) {
+        let amount = amount.clamp(-1.0, 1.0);
+        self.amount = if amount.abs() < SWEEP_DEAD_ZONE { 0.0 } else { amount };
+        if self.amount == 0.0 {
+            return;
+        }
+        // Rescaled past the dead zone, so the sweep starts at its very
+        // beginning rather than with a jump.
+        let t = ((self.amount.abs() - SWEEP_DEAD_ZONE) / (1.0 - SWEEP_DEAD_ZONE)) as f64;
+        let rate = f64::from(self.rate);
+        let edge = 20_000.0f64.min(rate * 0.45);
+        let (b0, b1, b2, a0, a1, a2) = if self.amount < 0.0 {
+            low_pass(rate, edge * (SWEEP_LOW_PASS_HZ / edge).powf(t), SWEEP_Q)
+        } else {
+            high_pass(rate, 20.0 * (SWEEP_HIGH_PASS_HZ / 20.0).powf(t), SWEEP_Q)
+        };
+        for stage in &mut self.stages {
+            stage.set_coeffs(b0, b1, b2, a0, a1, a2);
+        }
+    }
+
+    /// Filters a block of stereo audio in place; nothing to do while off.
+    pub fn process_stereo(&mut self, l: &mut [f32], r: &mut [f32]) {
+        if self.amount == 0.0 {
+            return;
+        }
+        for x in l.iter_mut() {
+            *x = self.stages[0].process(*x);
+        }
+        for x in r.iter_mut() {
+            *x = self.stages[1].process(*x);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +270,26 @@ mod tests {
     /// out any filter transient) can be discarded before measuring.
     fn tone(hz: f64, len: usize) -> Vec<f32> {
         (0..len).map(|i| (2.0 * PI * hz * i as f64 / RATE as f64).sin() as f32).collect()
+    }
+
+    fn swept(amount: f32, hz: f64) -> f32 {
+        let mut f = SweepFilter::new(RATE);
+        f.set_amount(amount);
+        let mut l = tone(hz, 8192);
+        let mut r = l.clone();
+        f.process_stereo(&mut l, &mut r);
+        rms(steady(&l))
+    }
+
+    #[test]
+    fn sweep_filter_cuts_lows_one_way_and_highs_the_other() {
+        let flat = rms(steady(&tone(100.0, 8192)));
+        assert_eq!(swept(0.0, 100.0), flat, "the middle leaves it alone");
+        assert_eq!(swept(0.02, 100.0), flat, "and so does a knob just off it");
+        assert!(swept(-0.9, 5000.0) < 0.1 * flat, "low-pass: the highs go");
+        assert!(swept(-0.9, 50.0) > 0.8 * flat, "but not the lows");
+        assert!(swept(0.9, 100.0) < 0.1 * flat, "high-pass: the lows go");
+        assert!(swept(0.9, 15000.0) > 0.8 * flat, "but not the highs");
     }
 
     fn rms(samples: &[f32]) -> f32 {

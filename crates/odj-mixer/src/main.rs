@@ -13,6 +13,7 @@
 
 mod devices;
 mod log;
+mod meters;
 mod midi;
 mod record_mode;
 mod recorder;
@@ -27,12 +28,11 @@ use anyhow::Result;
 use ratatui::DefaultTerminal;
 
 use odj_core::audio;
-use odj_core::filter::{MAX_DB, MIN_DB};
 use odj_core::tui;
 
 use devices::{Devices, Kind};
 use midi::{Learning, Targets};
-use routing::{Param, Routing};
+use routing::Routing;
 
 fn main() -> Result<()> {
     if std::env::args().nth(1).is_some_and(|a| a == "-h" || a == "--help") {
@@ -101,8 +101,8 @@ fn main() -> Result<()> {
     result
 }
 
-/// Picks the main output (see [`devices::builtin_output`]/
-/// `Settings.mixer_output`) and a MIDI controller, then runs
+/// Picks the main output (`Settings.mixer_output`, or
+/// [`devices::fallback_output`] if it's unset or unplugged) and a MIDI controller, then runs
 /// [`ui::run`] until it quits. The controller: exactly one *known*
 /// one (has at least one mapping in `Settings.mixer_midi_controllers`
 /// already — see `ui::bind_knob`) currently plugged in needs no
@@ -153,15 +153,33 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
         routing.lock().unwrap_or_else(|e| e.into_inner()).set_socket_listener(listener.clone());
     }
     // Restores the last session's output if one was saved; otherwise
-    // falls back to the internal speakers (see
-    // `devices::builtin_output`) rather than leaving nothing picked —
-    // no more mandatory startup picker. Settings' own Outputs tab
-    // (`ui::draw_settings`) can always override this, any time, which
-    // saves the choice from then on. Left `None` only if nothing saved
-    // parses (a settings file from before this existed) *and* no
-    // onboard output was found either.
-    let initial_output =
-        settings.mixer_output.as_deref().and_then(devices::parse_device_key).or_else(devices::builtin_output);
+    // falls back to a plugged-in DJ controller's master out, or the
+    // internal speakers (see `devices::fallback_output`), rather than
+    // leaving nothing picked — no more mandatory startup picker.
+    // Settings' own Outputs tab (`ui::draw_settings`) can always
+    // override this, any time, which saves the choice from then on.
+    // Left `None` only if nothing saved parses (a settings file from
+    // before this existed) *and* no fallback output was found either.
+    //
+    // A saved output that's unplugged right now is stood in for by the
+    // fallback for this run only — still saved, so it's back next time
+    // it's plugged in at startup. With no fallback either, it's kept
+    // anyway, and connecting keeps being retried in case it reappears.
+    let saved_output = settings.mixer_output.as_deref().and_then(devices::parse_device_key);
+    let initial_output = match saved_output {
+        Some(key) if devices_out.resolve(&key).is_ok() => Some(key),
+        saved => {
+            let fallback = devices::fallback_output();
+            if let (Some(saved), Some(fallback)) = (&saved, &fallback) {
+                log::log(&format!(
+                    "main output {} isn't connected: using {} for now",
+                    devices::short_name(&saved.0),
+                    devices::short_name(&fallback.0)
+                ));
+            }
+            fallback.or(saved)
+        }
+    };
     if let Some(key) = initial_output {
         routing.lock().unwrap_or_else(|e| e.into_inner()).set_main_output(Some(key));
     }
@@ -186,6 +204,16 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
         .iter()
         .filter_map(|(id, _)| odj_core::midi::device_slot(id).map(|(name, _)| (id.clone(), name)))
         .collect();
+    // A controller with a built-in mapping (`odj_core::midi_profiles`)
+    // comes with its knobs already mapped — known, so picked without
+    // asking, and no walkthrough for what it already covers.
+    let mut seeded = false;
+    for (_, name) in &present {
+        seeded |= midi::seed_built_in(&mut settings, name);
+    }
+    if seeded {
+        let _ = odj_core::memory::save_settings(&settings);
+    }
     let mut known_present: Vec<&(String, String)> =
         present.iter().filter(|(_, name)| settings.mixer_midi_controllers.contains_key(name)).collect();
     known_present.sort_by(|a, b| a.1.cmp(&b.1));
@@ -262,15 +290,19 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
 }
 
 /// Applies one MIDI knob's absolute position (`t`, `0.0..=1.0`) to
-/// whichever input/parameter `target` names (scaled into
-/// `MIN_DB..=MAX_DB` for EQ, same convention odj-player's old knob wiring
-/// used) — a no-op if that input isn't routed to anything right now.
+/// whichever input/parameter `target` names (scaled by
+/// [`Param::knob_value`], neutral at a knob's centre), or to the
+/// crossfader — a no-op if that input isn't routed to anything right now.
 /// `pub(crate)` so `ui::run` can rebuild the same dispatch closure
 /// when Settings' own MIDI tab switches to a different controller
 /// live, rather than only ever wiring one up here at startup.
 pub(crate) fn dispatch(target: &str, t: f32, routing: &Mutex<Routing>) {
+    if target == midi::CROSSFADER {
+        routing.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(t);
+        return;
+    }
     let Some(target) = midi::parse_target(target) else { return };
-    let value = if target.param == Param::Volume { t } else { MIN_DB + t * (MAX_DB - MIN_DB) };
+    let value = target.param.knob_value(t);
     let mut routing = routing.lock().unwrap_or_else(|e| e.into_inner());
     routing.set_param(&target.input, target.param, value);
     routing.note_midi_touch(&target.input, target.param);

@@ -16,7 +16,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
 use odj_core::audio::{self, Source};
 use odj_core::audio_link::{self, Listener};
-use odj_core::filter::ThreeBandEq;
+use odj_core::filter::{MAX_DB, MIN_DB, SweepFilter, ThreeBandEq};
 
 use crate::devices::{DeviceKey, Devices};
 
@@ -28,17 +28,77 @@ use crate::devices::{DeviceKey, Devices};
 const RING_STEREO_SAMPLES: usize = 4096;
 
 /// One Mixer parameter — every routed input (a hardware source or an
-/// odj-player deck's virtual sink alike) has all four.
+/// odj-player deck's virtual sink alike) has all of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Param {
     Volume,
     Low,
     Mid,
     High,
+    /// A trim before everything else, in dB: ±[`TRIM_DB`].
+    Trim,
+    /// One knob, `-1..=1`: low-pass to the left, high-pass to the right,
+    /// off in the middle — see `odj_core::filter::SweepFilter`.
+    Filter,
 }
 
+/// How far Trim goes either way, in dB.
+pub const TRIM_DB: f32 = 12.0;
+
 impl Param {
-    pub const ALL: [Param; 4] = [Param::Volume, Param::Low, Param::Mid, Param::High];
+    pub const ALL: [Param; 6] = [Param::Volume, Param::Low, Param::Mid, Param::High, Param::Trim, Param::Filter];
+    /// What the startup walkthrough asks a knob for — what every
+    /// controller's channel has, unlike Trim and Filter.
+    pub const ESSENTIAL: [Param; 4] = [Param::Volume, Param::Low, Param::Mid, Param::High];
+
+    /// The values this ranges over, and the one where it leaves the sound
+    /// as it is: `(min, neutral, max)`.
+    pub fn range(self) -> (f32, f32, f32) {
+        match self {
+            Param::Volume => (0.0, 1.0, 1.0),
+            Param::Low | Param::Mid | Param::High => (MIN_DB, 0.0, MAX_DB),
+            Param::Trim => (-TRIM_DB, 0.0, TRIM_DB),
+            Param::Filter => (-1.0, 0.0, 1.0),
+        }
+    }
+
+    /// The value for a MIDI knob at `t` (`0.0..=1.0`). A knob with a
+    /// centre detent sends 64 there, so 64 is neutral and each half of
+    /// the knob covers its own side of the range — the EQ's cut goes
+    /// further than its boost, but the middle is still flat.
+    pub fn knob_value(self, t: f32) -> f32 {
+        let (min, neutral, max) = self.range();
+        if self == Param::Volume {
+            return min + t * (max - min);
+        }
+        const MIDDLE: f32 = 64.0 / 127.0;
+        if t < MIDDLE { min + t / MIDDLE * (neutral - min) } else { neutral + (t - MIDDLE) / (1.0 - MIDDLE) * (max - neutral) }
+    }
+}
+
+/// Which side of the crossfader an input is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    A,
+    B,
+}
+
+/// The crossfader's side for `key`: odd-numbered decks on the left, even
+/// ones on the right, as a two-deck controller's are; anything else
+/// (the sampler, a hardware input) isn't faded.
+fn side(key: &DeviceKey) -> Option<Side> {
+    audio::deck_number(&key.0).map(|n| if n % 2 == 1 { Side::A } else { Side::B })
+}
+
+/// How loud `side` is with the crossfader at `x` (`0.0` all the way
+/// left, `1.0` right): both full in the middle, each fading out over
+/// the far half.
+fn crossfade(side: Option<Side>, x: f32) -> f32 {
+    match side {
+        None => 1.0,
+        Some(Side::A) => (2.0 * (1.0 - x)).clamp(0.0, 1.0),
+        Some(Side::B) => (2.0 * x).clamp(0.0, 1.0),
+    }
 }
 
 /// How many record-mode tracks exist — a fixed number of horizontal
@@ -113,6 +173,10 @@ pub(crate) struct MixedSource {
     /// own doc comment on why), so one shared value here is enough —
     /// no need to track it per input.
     rate: u32,
+    /// The crossfader, `0.0` (left) to `1.0` (right) — see [`crossfade`].
+    crossfader: f32,
+    /// The whole mix's level, as [`MixedInput::level`] is an input's.
+    level: f32,
 }
 
 /// A record-mode track armed to Play: its whole recording, decoded
@@ -130,7 +194,11 @@ pub(crate) struct PlayTrack {
 struct MixedInput {
     cons: ringbuf::HeapCons<f32>,
     volume: f32,
+    /// [`Param::Trim`], in dB.
+    trim_db: f32,
     eq: ThreeBandEq,
+    filter: SweepFilter,
+    side: Option<Side>,
     /// A record-mode track's capture tap, if one's installed — this
     /// input's own post-EQ, post-volume contribution (exactly what it
     /// already adds into `out`) is pushed here too, every render call.
@@ -178,6 +246,8 @@ impl MixedSource {
             search: 0.0,
             play_tracks: std::array::from_fn(|_| None),
             rate,
+            crossfader: 0.5,
+            level: 0.0,
         }
     }
 
@@ -265,9 +335,23 @@ impl MixedSource {
     }
 
     fn insert(&mut self, key: DeviceKey, cons: ringbuf::HeapCons<f32>, rate: u32) {
+        let side = side(&key);
         self.inputs.insert(
             key,
-            MixedInput { cons, volume: 1.0, eq: ThreeBandEq::new(rate), tap: None, muted: false, level: 0.0, backlog: 0.0, peak: 0.0, peak_left: 0.0 },
+            MixedInput {
+                cons,
+                volume: 1.0,
+                trim_db: 0.0,
+                eq: ThreeBandEq::new(rate),
+                filter: SweepFilter::new(rate),
+                side,
+                tap: None,
+                muted: false,
+                level: 0.0,
+                backlog: 0.0,
+                peak: 0.0,
+                peak_left: 0.0,
+            },
         );
     }
 
@@ -277,13 +361,15 @@ impl MixedSource {
 
     pub(crate) fn get(&self, key: &DeviceKey, param: Param) -> f32 {
         let Some(i) = self.inputs.get(key) else {
-            return if param == Param::Volume { 1.0 } else { 0.0 };
+            return param.range().1;
         };
         match param {
             Param::Volume => i.volume,
             Param::Low => i.eq.low_db(),
             Param::Mid => i.eq.mid_db(),
             Param::High => i.eq.high_db(),
+            Param::Trim => i.trim_db,
+            Param::Filter => i.filter.amount(),
         }
     }
 
@@ -294,7 +380,17 @@ impl MixedSource {
             Param::Low => i.eq.set_low_db(value),
             Param::Mid => i.eq.set_mid_db(value),
             Param::High => i.eq.set_high_db(value),
+            Param::Trim => i.trim_db = value.clamp(-TRIM_DB, TRIM_DB),
+            Param::Filter => i.filter.set_amount(value),
         }
+    }
+
+    pub(crate) fn set_crossfader(&mut self, x: f32) {
+        self.crossfader = x.clamp(0.0, 1.0);
+    }
+
+    pub(crate) fn level(&self) -> f32 {
+        self.level
     }
 }
 
@@ -320,6 +416,11 @@ impl Source for MixedSource {
                 r[i] = lr[1];
             }
             input.eq.process_stereo(l, r);
+            input.filter.process_stereo(l, r);
+            // Trim is on the way in and the crossfader a second
+            // fader on the way out; both only scale, so they're applied
+            // along with the volume.
+            let amp = input.volume * 10f32.powf(input.trim_db / 20.0) * crossfade(input.side, self.crossfader);
             // `scratch` is done holding this input's raw, pre-EQ samples
             // the moment `l`/`r` are read above — safe to reuse it right
             // back below for the exact post-EQ, post-volume values a
@@ -328,7 +429,7 @@ impl Source for MixedSource {
             // time).
             let mut block_peak = 0.0f32;
             for i in 0..frames {
-                let (ls, rs) = (l[i] * input.volume, r[i] * input.volume);
+                let (ls, rs) = (l[i] * amp, r[i] * amp);
                 block_peak = block_peak.max(ls.abs()).max(rs.abs());
                 // `muted` only ever suppresses the final mix — the
                 // capture tap below still sees this input's own
@@ -384,6 +485,8 @@ impl Source for MixedSource {
             let step = (frames as f64 * speed) as i64;
             self.playhead = (self.playhead as i64 + step).max(0) as u64;
         }
+        let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        self.level = decay_level(self.level, peak, frames, rate);
     }
 }
 
@@ -435,6 +538,9 @@ pub struct Routing {
     /// [`take_midi_touch`](Self::take_midi_touch)s it to move its own
     /// selection there, so turning a knob also highlights what it moved.
     midi_touch: Option<(DeviceKey, Param)>,
+    /// The crossfader, kept here too so an output opened later starts
+    /// with it where it is.
+    crossfader: f32,
 }
 
 impl Default for Routing {
@@ -452,7 +558,28 @@ impl Routing {
             socket_listener: None,
             buffer_frames,
             midi_touch: None,
+            crossfader: 0.5,
         }
+    }
+
+    /// The crossfader, `0.0` (all the way left, odd-numbered decks only)
+    /// to `1.0` (right, even-numbered ones); `0.5`, the middle, plays both.
+    pub fn crossfader(&self) -> f32 {
+        self.crossfader
+    }
+
+    pub fn set_crossfader(&mut self, x: f32) {
+        self.crossfader = x.clamp(0.0, 1.0);
+        for o in self.outputs.values() {
+            o.mixed.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(self.crossfader);
+        }
+    }
+
+    /// The main output's level — the whole mix, as heard — `0.0` while
+    /// nothing's open.
+    pub fn master_level(&self) -> f32 {
+        let Some(o) = self.main_output.as_ref().and_then(|key| self.outputs.get(key)) else { return 0.0 };
+        o.mixed.lock().unwrap_or_else(|e| e.into_inner()).level()
     }
 
     pub fn set_socket_listener(&mut self, listener: Arc<Listener>) {
@@ -622,11 +749,17 @@ impl Routing {
         let Some(output) = output else { return Ok(()) };
 
         if !self.outputs.contains_key(output) {
-            let (cards, choice) = devices_out.resolve(output)?;
+            // Named here: a failure to open the output would otherwise be
+            // reported as if it were the input's (whose route this is).
+            let (cards, choice) = devices_out
+                .resolve(output)
+                .map_err(|e| anyhow::anyhow!("output {}: {e}", crate::devices::short_name(&output.0)))?;
             let host = audio::host();
             let out = audio::Output::open(&host, &cards, &choice)?;
             let rate = out.sample_rate();
-            let mixed = Arc::new(Mutex::new(MixedSource::new(rate)));
+            let mut source = MixedSource::new(rate);
+            source.set_crossfader(self.crossfader);
+            let mixed = Arc::new(Mutex::new(source));
             let stream = out.start(mixed.clone(), self.buffer_frames)?;
             if let Err(e) = audio::verify_route(&host, &out) {
                 drop(stream);
@@ -889,6 +1022,56 @@ mod tests {
         mixed.render(&mut out, 0.0);
         assert!((out[0] - 0.5).abs() < 1e-4);
         assert!((out[1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_crossfader_fades_odd_decks_left_and_even_decks_right_and_nothing_else() {
+        let mix = |x: f32| {
+            let mut mixed = MixedSource::new(RATE);
+            let mut producers = Vec::new();
+            for name in ["odj-deck-1", "odj-deck-2", "card"] {
+                let (mut p, c) = input(8);
+                p.push_slice(&[1.0, 1.0]);
+                producers.push(p);
+                mixed.insert(key(name), c, RATE);
+            }
+            mixed.set_crossfader(x);
+            mixed.set(&key("odj-deck-2"), Param::Volume, 0.5);
+            mixed.set(&key("card"), Param::Volume, 0.25);
+            let mut out = [0.0f32; 2];
+            mixed.render(&mut out, 0.0);
+            out[0]
+        };
+        assert!((mix(0.5) - 1.75).abs() < 1e-4, "the middle plays everything: {}", mix(0.5));
+        assert!((mix(0.0) - 1.25).abs() < 1e-4, "left: deck 1 and the card: {}", mix(0.0));
+        assert!((mix(1.0) - 0.75).abs() < 1e-4, "right: deck 2 and the card: {}", mix(1.0));
+        assert!((mix(0.25) - 1.5).abs() < 1e-4, "a quarter: deck 2 at half: {}", mix(0.25));
+    }
+
+    #[test]
+    fn trim_is_in_decibels() {
+        let (mut p, c) = input(8);
+        p.push_slice(&[0.5, 0.5]);
+        let mut mixed = MixedSource::new(RATE);
+        mixed.insert(key("A"), c, RATE);
+        mixed.set(&key("A"), Param::Trim, 6.0);
+        assert_eq!(mixed.get(&key("A"), Param::Trim), 6.0);
+        let mut out = [0.0f32; 2];
+        mixed.render(&mut out, 0.0);
+        assert!((out[0] - 0.5 * 10f32.powf(0.3)).abs() < 1e-4, "{out:?}");
+        assert!((mixed.level() - out[0]).abs() < 1e-4, "the master level is the mix's");
+    }
+
+    #[test]
+    fn knobs_are_neutral_at_their_centre_detent() {
+        let middle = 64.0 / 127.0;
+        for param in [Param::Low, Param::Mid, Param::High, Param::Trim, Param::Filter] {
+            let (min, neutral, max) = param.range();
+            assert_eq!(param.knob_value(middle), neutral, "{param:?}");
+            assert_eq!(param.knob_value(0.0), min, "{param:?}");
+            assert!((param.knob_value(1.0) - max).abs() < 1e-5, "{param:?}");
+        }
+        assert_eq!(Param::Volume.knob_value(0.5), 0.5, "the volume fader has no middle");
     }
 
     #[test]

@@ -18,7 +18,10 @@ use ratatui::layout::Alignment;
 use ratatui::style::Style;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
+use odj_core::audio::Route;
+use odj_core::memory::Settings;
 use odj_core::midi::MidiKey;
+use odj_core::midi_profiles::{self, MIXER_PROFILE_VERSION, MixerControl};
 use odj_core::tui::{AMBER, centered};
 
 use crate::devices::{DeviceKey, device_key_string, parse_device_key};
@@ -47,8 +50,15 @@ fn param_name(p: Param) -> &'static str {
         Param::Low => "low",
         Param::Mid => "mid",
         Param::High => "high",
+        // Saved as "gain", what it was first called: mappings saved
+        // then keep working.
+        Param::Trim => "gain",
+        Param::Filter => "filter",
     }
 }
+
+/// The crossfader's target key — the one target that isn't an input's.
+pub const CROSSFADER: &str = "crossfader";
 
 /// The inverse of [`target_key`].
 pub fn parse_target(s: &str) -> Option<Target> {
@@ -59,9 +69,67 @@ pub fn parse_target(s: &str) -> Option<Target> {
         "low" => Param::Low,
         "mid" => Param::Mid,
         "high" => Param::High,
+        "gain" => Param::Trim,
+        "filter" => Param::Filter,
         _ => return None,
     };
     Some(Target { input: parse_device_key(device_part)?, param })
+}
+
+/// `name`'s built-in knobs (see `odj_core::midi_profiles`), as target
+/// key → knob, with the [`MIXER_PROFILE_VERSION`] each came in: a
+/// controller's deck n strip drives odj-player deck n's channel, and its
+/// crossfader the crossfader. Empty for a controller with no built-in
+/// mapping.
+pub fn built_in_knobs(name: &str) -> HashMap<String, (MidiKey, u32)> {
+    let mut knobs: HashMap<String, (MidiKey, u32)> = midi_profiles::mixer_knobs(name)
+        .into_iter()
+        .map(|(deck, control, key)| {
+            let (param, version) = match control {
+                MixerControl::Volume => (Param::Volume, 1),
+                MixerControl::Low => (Param::Low, 1),
+                MixerControl::Mid => (Param::Mid, 1),
+                MixerControl::High => (Param::High, 1),
+                MixerControl::Trim => (Param::Trim, 2),
+                MixerControl::Filter => (Param::Filter, 2),
+            };
+            let input = (odj_core::audio::deck_sink_name(deck), Route::Stereo(0, 1));
+            (target_key(&Target { input, param }), (key, version))
+        })
+        .collect();
+    if let Some(key) = midi_profiles::crossfader(name) {
+        knobs.insert(CROSSFADER.to_string(), (key, 2));
+    }
+    knobs
+}
+
+/// Gives controller `name` what's built in for it (see
+/// `odj_core::midi_profiles`) and it hasn't been given yet — by
+/// `settings.mixer_midi_profile_versions` — from then on they're
+/// ordinary saved mappings, remapped or cleared like learned ones (and
+/// a forgotten controller gets them back the next time it's used).
+/// Never over a mapping of the user's own: a knob already mapped to
+/// something else, or a target already mapped to some knob, stays as it
+/// is. Returns whether anything changed, i.e. whether `settings` needs
+/// saving.
+pub fn seed_built_in(settings: &mut Settings, name: &str) -> bool {
+    if !midi_profiles::is_known(name) {
+        return false;
+    }
+    let saved = settings.mixer_midi_controllers.get(name).filter(|m| !m.is_empty());
+    // A controller set up before versions were recorded has version 1.
+    let done = settings.mixer_midi_profile_versions.get(name).copied().unwrap_or(if saved.is_some() { 1 } else { 0 });
+    if done >= MIXER_PROFILE_VERSION {
+        return false;
+    }
+    let mappings = settings.mixer_midi_controllers.entry(name.to_string()).or_default();
+    for (target, (key, version)) in built_in_knobs(name) {
+        if version > done && !mappings.contains_key(&target) && !mappings.values().any(|&k| k == key) {
+            mappings.insert(target, key);
+        }
+    }
+    settings.mixer_midi_profile_versions.insert(name.to_string(), MIXER_PROFILE_VERSION);
+    true
 }
 
 /// The live knob→target map, shared with the MIDI callback — each knob
@@ -274,6 +342,54 @@ mod tests {
         targets.bind(MidiKey::from_message(0xB5, 7), "input:Turntable".into());
         assert_eq!(targets.get(MidiKey::from_message(0xB5, 7)), Some("input:Turntable".into()));
         assert_eq!(targets.get(MidiKey::from_message(0xB0, 7)), Some("input:Mic".into()));
+    }
+
+    const INPULSE: &str = "DJControl Inpulse 500:DJControl Inpulse 500 MIDI 1";
+
+    #[test]
+    fn a_built_in_controller_is_seeded_once_and_never_over_its_own_mappings() {
+        let mut settings = Settings::default();
+        assert!(!seed_built_in(&mut settings, "SINCO:SINCO SMC-PAD-Master"), "no built-in mapping");
+        assert!(settings.mixer_midi_controllers.is_empty());
+        assert!(settings.mixer_active_inputs.is_empty());
+
+        assert!(seed_built_in(&mut settings, INPULSE));
+        let knobs = &settings.mixer_midi_controllers[INPULSE];
+        assert_eq!(knobs.len(), 13, "6 knobs on each of 2 decks, and the crossfader");
+        assert_eq!(knobs["input:odj-deck-1#s0-1:volume"], MidiKey::from_message(0xB1, 0));
+        assert_eq!(knobs["input:odj-deck-2#s0-1:volume"], MidiKey::from_message(0xB2, 0));
+        assert_eq!(knobs["input:odj-deck-2#s0-1:high"], MidiKey::from_message(0xB2, 4));
+        assert_eq!(knobs["input:odj-deck-1#s0-1:filter"], MidiKey::from_message(0xB1, 1));
+        assert_eq!(knobs[CROSSFADER], MidiKey::from_message(0xB0, 0));
+        assert!(settings.mixer_active_inputs.is_empty(), "its input isn't added: it mixes that itself");
+
+        settings.mixer_midi_controllers.get_mut(INPULSE).unwrap().remove("input:odj-deck-1#s0-1:volume");
+        assert!(!seed_built_in(&mut settings, INPULSE), "already given everything: left alone");
+        assert_eq!(settings.mixer_midi_controllers[INPULSE].len(), 12);
+    }
+
+    #[test]
+    fn a_controller_set_up_before_gets_only_whats_new_and_keeps_its_own_changes() {
+        let mut settings = Settings::default();
+        let mine = MidiKey::from_message(0xB1, 77);
+        let trim_knob = MidiKey::from_message(0xB2, 5);
+        settings.mixer_midi_controllers.insert(
+            INPULSE.to_string(),
+            HashMap::from([
+                // Moved by the user from its built-in knob…
+                ("input:odj-deck-1#s0-1:volume".to_string(), mine),
+                // …and deck 2's trim knob used for something else.
+                ("input:card#s0-1:volume".to_string(), trim_knob),
+            ]),
+        );
+        assert!(seed_built_in(&mut settings, INPULSE));
+        let knobs = &settings.mixer_midi_controllers[INPULSE];
+        assert_eq!(knobs["input:odj-deck-1#s0-1:volume"], mine, "kept");
+        assert!(!knobs.contains_key("input:odj-deck-1#s0-1:high"), "from version 1, which it already had: not given again");
+        assert_eq!(knobs["input:odj-deck-1#s0-1:gain"], MidiKey::from_message(0xB1, 5), "new in version 2");
+        assert!(!knobs.contains_key("input:odj-deck-2#s0-1:gain"), "its knob is taken");
+        assert!(knobs.contains_key(CROSSFADER));
+        assert_eq!(settings.mixer_midi_profile_versions[INPULSE], MIXER_PROFILE_VERSION);
     }
 
     #[test]

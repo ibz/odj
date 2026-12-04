@@ -18,6 +18,7 @@ use ratatui::layout::Alignment;
 use ratatui::style::Style;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
+use odj_core::midi::MidiKey;
 use odj_core::tui::{AMBER, centered};
 
 use crate::devices::{DeviceKey, device_key_string, parse_device_key};
@@ -63,24 +64,29 @@ pub fn parse_target(s: &str) -> Option<Target> {
     Some(Target { input: parse_device_key(device_part)?, param })
 }
 
-/// The live CC→target map, shared with the MIDI callback — `target` is a
+/// The live knob→target map, shared with the MIDI callback — each knob
+/// keyed by its CC number and channel ([`MidiKey`]), `target` is a
 /// stable string key (`"input:<name>"` or `"player:<name>:<param>"`),
 /// looked up by whatever applies the change; see `ui::run`'s dispatch.
 #[derive(Default)]
-pub struct Targets(Mutex<HashMap<u8, String>>);
+pub struct Targets(Mutex<HashMap<MidiKey, String>>);
 
 impl Targets {
-    pub fn new(map: HashMap<u8, String>) -> Self {
+    pub fn new(map: HashMap<MidiKey, String>) -> Self {
         Self(Mutex::new(map))
     }
 
-    fn get(&self, cc: u8) -> Option<String> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&cc).cloned()
+    /// The target an incoming CC (keyed by [`MidiKey::from_message`])
+    /// drives: one bound on its exact channel, else one saved before
+    /// channels were recorded (any channel).
+    fn get(&self, cc: MidiKey) -> Option<String> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        cc.lookups().iter().find_map(|key| map.get(key).cloned())
     }
 
     /// Binds `cc` to `target`, replacing whatever `target` (not `cc`) was
     /// bound to before — each target has at most one knob.
-    pub fn bind(&self, cc: u8, target: String) {
+    pub fn bind(&self, cc: MidiKey, target: String) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, t| *t != target);
         map.insert(cc, target);
@@ -89,7 +95,7 @@ impl Targets {
     /// The CC currently bound to `target`, if any — the reverse of
     /// `get`, for showing current mappings back to the user (the
     /// Settings screen).
-    pub fn cc_for(&self, target: &str) -> Option<u8> {
+    pub fn cc_for(&self, target: &str) -> Option<MidiKey> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(_, t)| *t == target).map(|(&cc, _)| cc)
     }
 
@@ -105,7 +111,7 @@ impl Targets {
     /// caller tears down and reopens on the new port; this just means
     /// the same `Targets` (and so the same dispatch closure) can be
     /// reused across that swap rather than rebuilding it too.
-    pub fn replace(&self, map: HashMap<u8, String>) {
+    pub fn replace(&self, map: HashMap<MidiKey, String>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = map;
     }
 
@@ -126,7 +132,7 @@ impl Targets {
 
 /// Set by [`learn`] while it's waiting for a knob; [`connect`]'s callback
 /// sends the very next CC down it instead of dispatching that one.
-pub type Learning = Mutex<Option<mpsc::Sender<u8>>>;
+pub type Learning = Mutex<Option<mpsc::Sender<MidiKey>>>;
 
 /// Opens `port_id`, calling `dispatch(target, value)` (`value` is
 /// `0.0..=1.0`, the Control Change's absolute position) for every CC
@@ -150,6 +156,7 @@ pub fn connect(
                 if status & 0xF0 != 0xB0 {
                     return;
                 }
+                let cc = MidiKey::from_message(status, cc);
                 if let Some(tx) = learning.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = tx.send(cc);
                     return;
@@ -177,7 +184,7 @@ pub fn connect(
 /// from "a new one" by looking at one CC in isolation); see
 /// `ui::learn_unmapped`, which calls this in a loop and rejects whatever
 /// it's already captured earlier in the same walkthrough instead.
-pub fn learn(terminal: &mut DefaultTerminal, learning: &Arc<Learning>, label: &str) -> Result<Option<u8>> {
+pub fn learn(terminal: &mut DefaultTerminal, learning: &Arc<Learning>, label: &str) -> Result<Option<MidiKey>> {
     let (tx, rx) = mpsc::channel();
     *learning.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     let result = loop {
@@ -221,49 +228,81 @@ mod tests {
 
     use super::*;
 
+    /// CC `n` as learned on channel 1.
+    fn cc(n: u8) -> MidiKey {
+        MidiKey::from_message(0xB0, n)
+    }
+
     #[test]
     fn bind_replaces_the_same_targets_old_cc_not_the_new_ccs_old_target() {
         let targets = Targets::default();
-        targets.bind(10, "input:Mic".into());
-        targets.bind(11, "input:Turntable".into());
-        assert_eq!(targets.get(10), Some("input:Mic".into()));
-        assert_eq!(targets.get(11), Some("input:Turntable".into()));
+        targets.bind(cc(10), "input:Mic".into());
+        targets.bind(cc(11), "input:Turntable".into());
+        assert_eq!(targets.get(cc(10)), Some("input:Mic".into()));
+        assert_eq!(targets.get(cc(11)), Some("input:Turntable".into()));
 
         // Re-mapping "Mic" to a different knob drops its old CC entirely,
         // rather than leaving two knobs bound to the same target.
-        targets.bind(12, "input:Mic".into());
-        assert_eq!(targets.get(10), None, "the old knob no longer does anything");
-        assert_eq!(targets.get(12), Some("input:Mic".into()));
-        assert_eq!(targets.get(11), Some("input:Turntable".into()), "unrelated bindings survive");
+        targets.bind(cc(12), "input:Mic".into());
+        assert_eq!(targets.get(cc(10)), None, "the old knob no longer does anything");
+        assert_eq!(targets.get(cc(12)), Some("input:Mic".into()));
+        assert_eq!(targets.get(cc(11)), Some("input:Turntable".into()), "unrelated bindings survive");
+    }
+
+    #[test]
+    fn the_same_cc_on_another_channel_is_another_knob() {
+        // A Hercules Inpulse 500 sends both decks' volume faders as CC 0,
+        // deck 1's on channel 2 and deck 2's on channel 3.
+        let targets = Targets::default();
+        let deck1 = MidiKey::from_message(0xB1, 0);
+        let deck2 = MidiKey::from_message(0xB2, 0);
+        targets.bind(deck1, "input:Deck 1".into());
+        targets.bind(deck2, "input:Deck 2".into());
+        assert_eq!(targets.get(deck1), Some("input:Deck 1".into()));
+        assert_eq!(targets.get(deck2), Some("input:Deck 2".into()));
+        assert_eq!(targets.get(MidiKey::from_message(0xB0, 0)), None, "the crossfader, CC 0 on channel 1, isn't either");
+    }
+
+    #[test]
+    fn a_legacy_any_channel_binding_still_matches_until_relearned() {
+        let targets = Targets::default();
+        targets.bind(MidiKey::any_channel(7), "input:Mic".into());
+        assert_eq!(targets.get(MidiKey::from_message(0xB0, 7)), Some("input:Mic".into()));
+        assert_eq!(targets.get(MidiKey::from_message(0xB5, 7)), Some("input:Mic".into()));
+
+        // A knob learned on its own channel wins on that channel.
+        targets.bind(MidiKey::from_message(0xB5, 7), "input:Turntable".into());
+        assert_eq!(targets.get(MidiKey::from_message(0xB5, 7)), Some("input:Turntable".into()));
+        assert_eq!(targets.get(MidiKey::from_message(0xB0, 7)), Some("input:Mic".into()));
     }
 
     #[test]
     fn replace_discards_every_old_binding_in_favor_of_the_new_map() {
         let targets = Targets::default();
-        targets.bind(10, "input:Mic".into());
-        targets.replace(HashMap::from([(5, "input:Other".to_string())]));
-        assert_eq!(targets.get(10), None, "the old controller's bindings are gone");
-        assert_eq!(targets.get(5), Some("input:Other".into()));
+        targets.bind(cc(10), "input:Mic".into());
+        targets.replace(HashMap::from([(cc(5), "input:Other".to_string())]));
+        assert_eq!(targets.get(cc(10)), None, "the old controller's bindings are gone");
+        assert_eq!(targets.get(cc(5)), Some("input:Other".into()));
     }
 
     #[test]
     fn cc_for_finds_the_knob_bound_to_a_target() {
         let targets = Targets::default();
         assert_eq!(targets.cc_for("input:Mic"), None);
-        targets.bind(10, "input:Mic".into());
-        assert_eq!(targets.cc_for("input:Mic"), Some(10));
+        targets.bind(cc(10), "input:Mic".into());
+        assert_eq!(targets.cc_for("input:Mic"), Some(cc(10)));
         assert_eq!(targets.cc_for("input:Other"), None);
     }
 
     #[test]
     fn unbind_clears_only_the_named_targets_knob() {
         let targets = Targets::default();
-        targets.bind(10, "input:Mic".into());
-        targets.bind(11, "input:Turntable".into());
+        targets.bind(cc(10), "input:Mic".into());
+        targets.bind(cc(11), "input:Turntable".into());
         targets.unbind("input:Mic");
-        assert_eq!(targets.get(10), None);
+        assert_eq!(targets.get(cc(10)), None);
         assert_eq!(targets.cc_for("input:Mic"), None);
-        assert_eq!(targets.get(11), Some("input:Turntable".into()), "unrelated bindings survive");
+        assert_eq!(targets.get(cc(11)), Some("input:Turntable".into()), "unrelated bindings survive");
     }
 
     #[test]

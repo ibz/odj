@@ -26,10 +26,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::midi::MidiKey;
 use crate::tui::{AMBER, DIM, centered};
 
 /// How many pads a controller has here — the classic 4×4 grid.
 pub const PADS: usize = 16;
+
+/// Each pad's learned note (and the channel it came on), `None` for a pad
+/// not learned.
+pub type PadNotes = [Option<MidiKey>; PADS];
 
 /// What a pad press does: called on the MIDI thread with the pad index
 /// and `true` for Note On, `false` for Note Off.
@@ -45,27 +50,22 @@ pub struct PadConfig {
     /// `crate::midi::stable_name`), resolved to a current port id when
     /// restoring rather than persisting a connection-order id.
     pub last: Option<String>,
-    /// The MIDI note each pad responds to, per device: `controllers[name][pad]`.
-    pub controllers: HashMap<String, HashMap<usize, u8>>,
+    /// The MIDI note each pad responds to, per device:
+    /// `controllers[name][pad]`. An unlearned pad has no entry.
+    pub controllers: HashMap<String, HashMap<usize, MidiKey>>,
 }
 
 impl PadConfig {
-    /// The learned notes for `name`, `0` for an unlearned pad — `None` if
-    /// nothing at all is learned on it.
-    pub fn pad_notes_for(&self, name: &str) -> Option<[u8; PADS]> {
+    /// The learned notes for `name` — `None` if nothing at all is
+    /// learned on it.
+    pub fn pad_notes_for(&self, name: &str) -> Option<PadNotes> {
         let map = self.controllers.get(name)?;
-        let mut notes = [0u8; PADS];
-        for (pad, note) in map {
-            if *pad < PADS {
-                notes[*pad] = *note;
-            }
-        }
-        Some(notes)
+        Some(std::array::from_fn(|pad| map.get(&pad).copied()))
     }
 
-    /// Remembers `notes` for `name` (`0` meaning unlearned).
-    pub fn set_pad_notes_for(&mut self, name: String, notes: [u8; PADS]) {
-        let map = notes.iter().enumerate().filter(|&(_, &n)| n != 0).map(|(pad, &n)| (pad, n)).collect();
+    /// Remembers `notes` for `name`.
+    pub fn set_pad_notes_for(&mut self, name: String, notes: PadNotes) {
+        let map = notes.iter().enumerate().filter_map(|(pad, n)| n.map(|n| (pad, n))).collect();
         self.controllers.insert(name, map);
     }
 }
@@ -119,22 +119,18 @@ pub struct LearnRequest {
     pub pad: Option<usize>,
 }
 
-/// The pad whose entry in `pad_notes` is `note`, if any.
-pub fn note_to_pad(note: u8, pad_notes: &[u8; PADS]) -> Option<usize> {
-    // 0 is the "unlearned" sentinel (see `PadConfig::set_pad_notes_for`),
-    // never a real mapping — otherwise a device with only some pads
-    // learned would fire its first unlearned one on note 0.
-    if note == 0 {
-        return None;
-    }
-    pad_notes.iter().position(|&n| n == note)
+/// The pad an incoming `note` (keyed by [`MidiKey::from_message`])
+/// triggers, if any: one learned on its exact channel, else one saved
+/// before channels were recorded (any channel).
+pub fn note_to_pad(note: MidiKey, pad_notes: &PadNotes) -> Option<usize> {
+    note.lookups().into_iter().find_map(|key| pad_notes.iter().position(|&n| n == Some(key)))
 }
 
 /// Opens `port_id`, calling `handler(pad, true)` on Note On (velocity > 0)
 /// and `handler(pad, false)` on Note Off (or Note On with velocity 0, the
 /// running-status convention). `None` if the port no longer exists or
 /// can't be opened; dropping the returned connection closes it.
-pub fn connect(port_id: &str, handler: PadHandler, pad_notes: [u8; PADS]) -> Option<midir::MidiInputConnection<()>> {
+pub fn connect(port_id: &str, handler: PadHandler, pad_notes: PadNotes) -> Option<midir::MidiInputConnection<()>> {
     let mut input = midir::MidiInput::new("odj").ok()?;
     input.ignore(midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex);
     let port = input.find_port_by_id(port_id)?;
@@ -144,7 +140,7 @@ pub fn connect(port_id: &str, handler: PadHandler, pad_notes: [u8; PADS]) -> Opt
             "odj-pads-in",
             move |_stamp, message, &mut ()| {
                 let &[status, note, velocity, ..] = message else { return };
-                let Some(pad) = note_to_pad(note, &pad_notes) else { return };
+                let Some(pad) = note_to_pad(MidiKey::from_message(status, note), &pad_notes) else { return };
                 match status & 0xF0 {
                     0x90 if velocity > 0 => handler(pad, true),
                     0x80 | 0x90 => handler(pad, false),
@@ -157,9 +153,9 @@ pub fn connect(port_id: &str, handler: PadHandler, pad_notes: [u8; PADS]) -> Opt
 }
 
 /// Opens `port_id` purely to listen: every Note On (velocity > 0) is sent
-/// down the returned channel, for learning. `None` if the port can't be
+/// down the returned channel, with the channel it came on, for learning. `None` if the port can't be
 /// opened; the connection closes when the returned one is dropped.
-fn listen_notes(port_id: &str) -> Option<(midir::MidiInputConnection<()>, mpsc::Receiver<u8>)> {
+fn listen_notes(port_id: &str) -> Option<(midir::MidiInputConnection<()>, mpsc::Receiver<MidiKey>)> {
     let mut input = midir::MidiInput::new("odj").ok()?;
     input.ignore(midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex);
     let port = input.find_port_by_id(port_id)?;
@@ -171,7 +167,7 @@ fn listen_notes(port_id: &str) -> Option<(midir::MidiInputConnection<()>, mpsc::
             move |_stamp, message, &mut ()| {
                 let &[status, note, velocity, ..] = message else { return };
                 if status & 0xF0 == 0x90 && velocity > 0 {
-                    let _ = tx.send(note);
+                    let _ = tx.send(MidiKey::from_message(status, note));
                 }
             },
             (),
@@ -189,12 +185,12 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// whichever note each press sends — so a newly-picked device works
 /// regardless of how it numbers its pads. `Esc` stops early rather than
 /// requiring all 16: whatever's already been pressed is kept (unpressed
-/// pads stay at the `0` "unlearned" sentinel), returning `Ok(None)` only
+/// pads stay unlearned), returning `Ok(None)` only
 /// if nothing was learned yet either. `Ctrl+C` always discards the lot
 /// instead, same as `Ok(None)` for a port that can't be opened.
-pub fn learn_pad_notes(terminal: &mut DefaultTerminal, port_id: &str) -> Result<Option<[u8; PADS]>> {
+pub fn learn_pad_notes(terminal: &mut DefaultTerminal, port_id: &str) -> Result<Option<PadNotes>> {
     let Some((_conn, rx)) = listen_notes(port_id) else { return Ok(None) };
-    let mut notes = [0u8; PADS];
+    let mut notes: PadNotes = [None; PADS];
     let mut pad = 0;
     while pad < PADS {
         terminal.draw(|f| draw_learn_screen(f, pad, false))?;
@@ -211,7 +207,7 @@ pub fn learn_pad_notes(terminal: &mut DefaultTerminal, port_id: &str) -> Result<
         }
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(note) => {
-                notes[pad] = note;
+                notes[pad] = Some(note);
                 pad += 1;
                 std::thread::sleep(DEBOUNCE);
                 while rx.try_recv().is_ok() {}
@@ -227,7 +223,7 @@ pub fn learn_pad_notes(terminal: &mut DefaultTerminal, port_id: &str) -> Result<
 /// returns it — Settings' per-pad configure, as opposed to
 /// [`learn_pad_notes`]' whole walkthrough. `Ok(None)` if `Esc`/`Ctrl+C`
 /// cancels, or the port can't be opened.
-pub fn learn_one_pad(terminal: &mut DefaultTerminal, port_id: &str, pad: usize) -> Result<Option<u8>> {
+pub fn learn_one_pad(terminal: &mut DefaultTerminal, port_id: &str, pad: usize) -> Result<Option<MidiKey>> {
     let Some((_conn, rx)) = listen_notes(port_id) else { return Ok(None) };
     loop {
         terminal.draw(|f| draw_learn_screen(f, pad, true))?;
@@ -369,7 +365,7 @@ impl PadMidi {
         if !or_only_known {
             return;
         }
-        let known_present: Vec<(String, String, [u8; PADS])> = crate::midi::list_ports()
+        let known_present: Vec<(String, String, PadNotes)> = crate::midi::list_ports()
             .into_iter()
             .filter_map(|(id, label)| {
                 let name = crate::midi::stable_name(&id, &label);
@@ -403,7 +399,7 @@ impl PadMidi {
     /// Applies a completed 16-pad walkthrough: remembers the notes (or,
     /// if the user cancelled before learning any, leaves everything as it
     /// was) and connects the device.
-    pub fn finish_learn(&mut self, req: LearnRequest, notes: Option<[u8; PADS]>) {
+    pub fn finish_learn(&mut self, req: LearnRequest, notes: Option<PadNotes>) {
         if let Some(notes) = notes {
             self.config.set_pad_notes_for(req.name.clone(), notes);
             self.connect_device(&req.port_id, &req.name, notes);
@@ -415,7 +411,7 @@ impl PadMidi {
     /// either, moves the cursor there and queues learning it too — so
     /// filling in a run of unmapped pads is just pressing them in turn,
     /// `Esc` to stop.
-    pub fn finish_pad_learn(&mut self, req: LearnRequest, pad: usize, note: Option<u8>) {
+    pub fn finish_pad_learn(&mut self, req: LearnRequest, pad: usize, note: Option<MidiKey>) {
         let Some(note) = note else { return };
         self.set_pad_note(&req.name, pad, Some(note));
         let next = pad + 1;
@@ -426,9 +422,8 @@ impl PadMidi {
     }
 
     /// `name`'s learned note per pad, `None` for an unlearned one.
-    pub fn pad_notes_of(&self, name: &str) -> [Option<u8>; PADS] {
-        let map = self.config.controllers.get(name);
-        std::array::from_fn(|pad| map.and_then(|m| m.get(&pad).copied()))
+    pub fn pad_notes_of(&self, name: &str) -> PadNotes {
+        self.config.pad_notes_for(name).unwrap_or([None; PADS])
     }
 
     /// Handles a key on the Settings MIDI tab. `false` means it wasn't
@@ -502,7 +497,7 @@ impl PadMidi {
     /// (Re)opens `port_id` with `notes` and remembers it as the device to
     /// restore next time. Drops the previous connection first — a
     /// connection is tied to one specific port and can't be redirected.
-    fn connect_device(&mut self, port_id: &str, name: &str, notes: [u8; PADS]) {
+    fn connect_device(&mut self, port_id: &str, name: &str, notes: PadNotes) {
         self.conn = None;
         self.device = None;
         match connect(port_id, self.handler.clone(), notes) {
@@ -542,7 +537,7 @@ impl PadMidi {
     /// other pad that had it — one note only ever triggers one pad. A
     /// device left with nothing learned is dropped entirely, and stops
     /// being used.
-    fn set_pad_note(&mut self, name: &str, pad: usize, note: Option<u8>) {
+    fn set_pad_note(&mut self, name: &str, pad: usize, note: Option<MidiKey>) {
         let map = self.config.controllers.entry(name.to_string()).or_default();
         match note {
             Some(note) => {
@@ -640,8 +635,18 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn default_pad_notes() -> [u8; PADS] {
-        std::array::from_fn(|i| 36 + i as u8)
+    /// Pads 1–16 on notes 36–51, saved before channels were recorded.
+    fn default_pad_notes() -> PadNotes {
+        std::array::from_fn(|i| Some(MidiKey::any_channel(36 + i as u8)))
+    }
+
+    fn any(n: u8) -> Option<MidiKey> {
+        Some(MidiKey::any_channel(n))
+    }
+
+    /// An incoming Note On for `note` on (0-based) `channel`.
+    fn on(channel: u8, note: u8) -> MidiKey {
+        MidiKey::from_message(0x90 | channel, note)
     }
 
     /// A `PadMidi` whose pad presses and saves are just recorded.
@@ -673,32 +678,52 @@ mod tests {
 
     #[test]
     fn note_to_pad_looks_up_the_table() {
-        let notes = default_pad_notes(); // 36..=51
-        assert_eq!(note_to_pad(35, &notes), None, "below the table");
-        assert_eq!(note_to_pad(36, &notes), Some(0));
-        assert_eq!(note_to_pad(51, &notes), Some(15), "the last pad");
-        assert_eq!(note_to_pad(52, &notes), None, "above the table");
-        let mut partial = [0u8; PADS];
-        partial[3] = 40;
-        assert_eq!(note_to_pad(0, &partial), None, "0 marks an unlearned pad, never a mapping");
-        assert_eq!(note_to_pad(40, &partial), Some(3));
+        let notes = default_pad_notes(); // 36..=51, any channel
+        assert_eq!(note_to_pad(on(0, 35), &notes), None, "below the table");
+        assert_eq!(note_to_pad(on(0, 36), &notes), Some(0));
+        assert_eq!(note_to_pad(on(9, 36), &notes), Some(0), "a legacy mapping matches on any channel");
+        assert_eq!(note_to_pad(on(0, 51), &notes), Some(15), "the last pad");
+        assert_eq!(note_to_pad(on(0, 52), &notes), None, "above the table");
+        let mut partial = [None; PADS];
+        partial[3] = any(40);
+        assert_eq!(note_to_pad(on(0, 0), &partial), None, "an unlearned pad never matches");
+        assert_eq!(note_to_pad(on(0, 40), &partial), Some(3));
 
         // Real hardware (an M-VAVE SMC-PAD) sends pads in groups of 4,
         // descending by 4 each group — not a straight ascending range.
-        let quirky = [96, 97, 98, 99, 92, 93, 94, 95, 88, 89, 90, 91, 84, 85, 86, 87];
-        assert_eq!(note_to_pad(88, &quirky), Some(8), "pad 9 sends note 88, not base + 8");
-        assert_eq!(note_to_pad(85, &quirky), Some(13));
-        assert_eq!(note_to_pad(100, &quirky), None);
+        let quirky = [96, 97, 98, 99, 92, 93, 94, 95, 88, 89, 90, 91, 84, 85, 86, 87].map(any);
+        assert_eq!(note_to_pad(on(0, 88), &quirky), Some(8), "pad 9 sends note 88, not base + 8");
+        assert_eq!(note_to_pad(on(0, 85), &quirky), Some(13));
+        assert_eq!(note_to_pad(on(0, 100), &quirky), None);
+    }
+
+    #[test]
+    fn note_to_pad_tells_channels_apart_and_takes_note_0() {
+        // A Hercules Inpulse 500: deck 1's Hot Cue pads are notes 0–7 on
+        // channel 7 (nibble 6), deck 2's the same notes on channel 8 —
+        // and deck 1's Play button is note 7 on channel 2.
+        let deck1: PadNotes = std::array::from_fn(|i| (i < 8).then(|| on(6, i as u8)));
+        assert_eq!(note_to_pad(on(6, 0), &deck1), Some(0), "note 0 is a real pad, not 'unlearned'");
+        assert_eq!(note_to_pad(on(6, 7), &deck1), Some(7));
+        assert_eq!(note_to_pad(on(7, 0), &deck1), None, "deck 2's pad 1 isn't deck 1's");
+        assert_eq!(note_to_pad(on(1, 7), &deck1), None, "Play isn't pad 8");
+
+        // An exact-channel pad wins over a legacy any-channel one.
+        let mut mixed = [None; PADS];
+        mixed[0] = any(5);
+        mixed[1] = Some(on(3, 5));
+        assert_eq!(note_to_pad(on(3, 5), &mixed), Some(1));
+        assert_eq!(note_to_pad(on(4, 5), &mixed), Some(0));
     }
 
     #[test]
     fn device_rows_lists_a_known_device_with_its_learned_pad_count() {
         let mut config = PadConfig::default();
         let mut notes = default_pad_notes();
-        notes[7] = 0; // left unlearned after an early Esc
+        notes[7] = None; // left unlearned after an early Esc
         config.set_pad_notes_for("zzz-not-a-real-pad".into(), notes);
         let row = device_rows(&config).into_iter().find(|r| r.name == "zzz-not-a-real-pad").expect("known row listed");
-        assert_eq!(row.mappings, PADS - 1, "the 0 sentinel isn't a learned pad");
+        assert_eq!(row.mappings, PADS - 1, "an unlearned pad isn't counted");
         assert!(!row.present, "nothing real is named this");
     }
 
@@ -714,18 +739,18 @@ mod tests {
     #[test]
     fn configure_lists_and_clears_single_pads() {
         let (mut m, saved) = midi();
-        let mut notes = [0u8; PADS];
-        notes[0] = 36;
-        notes[1] = 37;
+        let mut notes = [None; PADS];
+        notes[0] = any(36);
+        notes[1] = any(37);
         m.config.set_pad_notes_for("zzz-not-a-real-pad".into(), notes);
         m.selected = m.rows().iter().position(|r| r.name == "zzz-not-a-real-pad").expect("known row listed");
 
         assert!(m.key(KeyCode::Char('c')));
         assert_eq!(m.pad_config.as_deref(), Some("zzz-not-a-real-pad"));
-        assert_eq!(m.pad_notes_of("zzz-not-a-real-pad")[..3], [Some(36), Some(37), None]);
+        assert_eq!(m.pad_notes_of("zzz-not-a-real-pad")[..3], [any(36), any(37), None]);
 
         m.key(KeyCode::Char('x')); // clears pad 1 only
-        assert_eq!(m.pad_notes_of("zzz-not-a-real-pad")[..2], [None, Some(37)]);
+        assert_eq!(m.pad_notes_of("zzz-not-a-real-pad")[..2], [None, any(37)]);
         assert!(!saved.lock().unwrap().is_empty(), "saved");
 
         // Enter on a device that isn't plugged in can't learn anything.
@@ -745,22 +770,22 @@ mod tests {
     #[test]
     fn learning_a_pad_chains_onto_the_next_one_only_while_its_unmapped() {
         let (mut m, _) = midi();
-        let mut notes = [0u8; PADS];
-        notes[2] = 50; // pad 3 already learned
+        let mut notes = [None; PADS];
+        notes[2] = any(50); // pad 3 already learned
         m.config.set_pad_notes_for("zzz-not-a-real-pad".into(), notes);
         m.pad_config = Some("zzz-not-a-real-pad".into());
         let req = |pad| LearnRequest { name: "zzz-not-a-real-pad".into(), port_id: "p".into(), pad: Some(pad) };
 
-        m.finish_pad_learn(req(0), 0, Some(36));
+        m.finish_pad_learn(req(0), 0, Some(on(0, 36)));
         assert_eq!(m.pad_selected, 1);
         assert_eq!(m.take_learn().and_then(|r| r.pad), Some(1), "pad 2 is unmapped: keep going");
 
-        m.finish_pad_learn(req(1), 1, Some(37));
+        m.finish_pad_learn(req(1), 1, Some(on(0, 37)));
         assert!(m.take_learn().is_none(), "pad 3 is already mapped: stop");
 
         m.finish_pad_learn(req(5), 5, None);
         assert!(m.take_learn().is_none(), "cancelled (Esc): stop");
-        assert_eq!(m.pad_notes_of("zzz-not-a-real-pad")[..3], [Some(36), Some(37), Some(50)]);
+        assert_eq!(m.pad_notes_of("zzz-not-a-real-pad")[..3], [Some(on(0, 36)), Some(on(0, 37)), any(50)]);
     }
 
     #[test]
@@ -768,16 +793,16 @@ mod tests {
         let (mut m, _) = midi();
         m.config.set_pad_notes_for("zzz-not-a-real-pad".into(), default_pad_notes());
         let req = LearnRequest { name: "zzz-not-a-real-pad".into(), port_id: "p".into(), pad: Some(0) };
-        m.finish_pad_learn(req, 0, Some(40)); // pad 5's note
+        m.finish_pad_learn(req, 0, any(40)); // pad 5's note
         let notes = m.pad_notes_of("zzz-not-a-real-pad");
-        assert_eq!(notes[0], Some(40));
+        assert_eq!(notes[0], any(40));
         assert_eq!(notes[4], None);
     }
 
     #[test]
     fn forget_drops_a_devices_learned_pads() {
         let (mut m, _) = midi();
-        m.config.set_pad_notes_for("zzz-not-a-real-pad".into(), [36; PADS]);
+        m.config.set_pad_notes_for("zzz-not-a-real-pad".into(), [any(36); PADS]);
         m.selected = m.rows().iter().position(|r| r.name == "zzz-not-a-real-pad").expect("known row listed");
         m.key(KeyCode::Char('x'));
         assert!(m.config.controllers.is_empty(), "the learned pad notes are gone");

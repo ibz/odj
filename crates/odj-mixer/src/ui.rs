@@ -32,6 +32,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Widge
 
 use odj_core::audio;
 use odj_core::filter::{MAX_DB, MIN_DB};
+use odj_core::midi::MidiKey;
 use odj_core::tui::{AMBER, DIM, Help, PAGE_HINT, Page, centered, draw_help, key_hint, tab_span, wrap};
 
 use crate::devices::{DeviceKey, Devices, Entry, device_key_string};
@@ -355,7 +356,7 @@ fn apply_record_search(search_back: &mut Option<Hold>, search_fwd: &mut Option<H
 /// both sides. `controller` is whichever one's actually connected
 /// right now (see [`run`]'s own `controller` state) — each keeps its
 /// own map, so mapping a knob on one never touches another's.
-fn bind_knob(targets: &Targets, controller: &str, cc: u8, target: String) {
+fn bind_knob(targets: &Targets, controller: &str, cc: MidiKey, target: String) {
     targets.bind(cc, target.clone());
     let mut settings = odj_core::memory::load_settings();
     let knobs = settings.mixer_midi_controllers.entry(controller.to_string()).or_default();
@@ -440,7 +441,7 @@ fn set_buffer_frames_setting(frames: u32) {
 /// Returns whatever `name` already has mapped (or an empty map if
 /// it's never been used before), for the caller to seed a fresh
 /// `Targets` with when switching to it live (see [`run`]'s MIDI tab).
-fn set_controller(name: &str) -> HashMap<String, u8> {
+fn set_controller(name: &str) -> HashMap<String, MidiKey> {
     let mut settings = odj_core::memory::load_settings();
     let knobs = settings.mixer_midi_controllers.get(name).cloned().unwrap_or_default();
     settings.mixer_midi_last = Some(name.to_string());
@@ -473,7 +474,7 @@ fn forget_controller(name: &str) {
 /// a physical knob on their own hardware, so auto-prompting for one on
 /// every detected input would mostly just be noise. An input's
 /// Volume/EQ can still be mapped on demand from Settings.
-fn unmapped_targets(deck_entries: &[Entry], already: &HashMap<String, u8>) -> Vec<(String, String)> {
+fn unmapped_targets(deck_entries: &[Entry], already: &HashMap<String, MidiKey>) -> Vec<(String, String)> {
     let mut todo = Vec::new();
     for e in deck_entries {
         for param in Param::ALL {
@@ -501,7 +502,7 @@ pub fn learn_unmapped(
     terminal: &mut DefaultTerminal,
     devices_deck: &Devices,
     controller: &str,
-    already: &HashMap<String, u8>,
+    already: &HashMap<String, MidiKey>,
     targets: &Arc<Targets>,
     learning: &Arc<Learning>,
 ) -> Result<()> {
@@ -663,7 +664,7 @@ struct ChannelRow {
     /// This row's own 4 mapped CCs, High/Mid/Low/Volume (same order
     /// [`control_param`] uses) — shown on the row's own 2nd line, so a
     /// mapping can be seen without drilling in to check one at a time.
-    midi: [Option<u8>; 4],
+    midi: [Option<MidiKey>; 4],
 }
 
 /// Every currently detected [`Channel`], plus one more row for any
@@ -677,7 +678,7 @@ struct ChannelRow {
 /// label or availability to show, so [`phantom_channel`] derives
 /// what it can from the device key alone.
 fn build_channel_rows(channels: &[Channel], routing: &Routing, targets: &Targets) -> Vec<ChannelRow> {
-    let midi_for = |key: &DeviceKey| -> [Option<u8>; 4] {
+    let midi_for = |key: &DeviceKey| -> [Option<MidiKey>; 4] {
         std::array::from_fn(|i| targets.cc_for(&midi::target_key(&Target { input: key.clone(), param: control_param(i) })))
     };
     let mut rows: Vec<ChannelRow> = channels
@@ -738,7 +739,7 @@ struct ControllerRow {
     mappings: usize,
 }
 
-fn build_controller_rows(known: &HashMap<String, HashMap<String, u8>>) -> Vec<ControllerRow> {
+fn build_controller_rows(known: &HashMap<String, HashMap<String, MidiKey>>) -> Vec<ControllerRow> {
     let ports = odj_core::midi::list_ports();
     let mut names: Vec<String> = known.keys().cloned().collect();
     for (id, label) in &ports {
@@ -768,16 +769,26 @@ struct ParamRow {
     /// (see [`build_controller_mapping_rows`]), where rows span every
     /// channel at once.
     label: String,
-    cc: Option<u8>,
+    cc: Option<MidiKey>,
 }
 
 /// A [`ChannelRow`]'s own 2nd line: its MIDI mapping summary,
 /// High/Mid/Low/Volume in that order (same as the channel strip itself
 /// reads, top to bottom, and the same order [`ChannelRow::midi`] is
-/// built in) — "—" for whichever of the 4 isn't mapped.
-fn midi_summary(midi: &[Option<u8>; 4]) -> String {
-    let cc = |cc: Option<u8>| cc.map_or("—".to_string(), |c| c.to_string());
-    format!("MIDI  H:{}  M:{}  L:{}  V:{}", cc(midi[0]), cc(midi[1]), cc(midi[2]), cc(midi[3]))
+/// built in) — "—" for whichever of the 4 isn't mapped. A strip's knobs
+/// usually all sit on one MIDI channel (one deck's section of a
+/// controller); then that channel is shown once up front rather than on
+/// every knob.
+fn midi_summary(midi: &[Option<MidiKey>; 4]) -> String {
+    let mut channels = midi.iter().flatten().map(|k| k.channel);
+    let shared = channels.next().filter(|first| channels.all(|c| c == *first)).flatten();
+    let cc = |cc: Option<MidiKey>| match (cc, shared) {
+        (None, _) => "—".to_string(),
+        (Some(k), Some(_)) => k.number.to_string(),
+        (Some(k), None) => k.to_string(),
+    };
+    let prefix = shared.map_or("MIDI".to_string(), |ch| format!("MIDI ch{}", ch + 1));
+    format!("{prefix}  H:{}  M:{}  L:{}  V:{}", cc(midi[0]), cc(midi[1]), cc(midi[2]), cc(midi[3]))
 }
 
 fn build_param_rows(key: &DeviceKey, targets: &Targets) -> Vec<ParamRow> {
@@ -798,7 +809,7 @@ fn build_param_rows(key: &DeviceKey, targets: &Targets) -> Vec<ParamRow> {
 /// them (a controller other than the one in use has its own phantom
 /// devices, which `channel_rows`, built from the live `Targets`, can't
 /// know about) — each with whatever CC `saved` binds to it, if any.
-fn build_controller_mapping_rows(channel_rows: &[ChannelRow], saved: &HashMap<String, u8>) -> Vec<ParamRow> {
+fn build_controller_mapping_rows(channel_rows: &[ChannelRow], saved: &HashMap<String, MidiKey>) -> Vec<ParamRow> {
     let mut keys: Vec<(DeviceKey, String)> = channel_rows.iter().map(|r| (r.key.clone(), r.label.clone())).collect();
     let mut extra: Vec<DeviceKey> = saved
         .keys()
@@ -1436,7 +1447,7 @@ fn draw_mixer(
     channels: &[Channel],
     selected_channel: usize,
     selected_control: usize,
-    current_cc: Option<u8>,
+    current_cc: Option<MidiKey>,
     routing: &Routing,
     status: Option<&str>,
     record_mode_capturing: bool,
@@ -2224,6 +2235,11 @@ mod tests {
 
     use super::*;
 
+    /// CC `n` as learned on channel 2.
+    fn cc(n: u8) -> MidiKey {
+        MidiKey::from_message(0xB1, n)
+    }
+
     fn entry(id: &str, label: &str) -> Entry {
         Entry { key: (id.to_string(), Route::Stereo(0, 1)), label: label.to_string(), available: true }
     }
@@ -2255,7 +2271,7 @@ mod tests {
     fn unmapped_targets_skips_whatever_is_already_bound() {
         let decks = [entry("odj-deck-1", "Deck 1")];
         let bound = midi::target_key(&Target { input: decks[0].key.clone(), param: Param::Volume });
-        let already = HashMap::from([(bound.clone(), 2u8)]);
+        let already = HashMap::from([(bound.clone(), cc(2))]);
         let todo = unmapped_targets(&decks, &already);
         assert_eq!(todo.len(), 3, "Low/Mid/High still unmapped");
         assert!(!todo.iter().any(|(_, t)| *t == bound));
@@ -2427,7 +2443,7 @@ mod tests {
         let routing = Routing::default();
         let targets = Targets::default();
         let gone = ("missing-deck".to_string(), Route::Stereo(0, 1));
-        targets.bind(5, midi::target_key(&Target { input: gone.clone(), param: Param::Volume }));
+        targets.bind(cc(5), midi::target_key(&Target { input: gone.clone(), param: Param::Volume }));
 
         // Not in `channels` at all — nothing currently detects it. Its
         // id doesn't match a deck's or odj-sampler's own naming, so
@@ -2447,7 +2463,7 @@ mod tests {
         let channels = build_channels(&[], &decks);
         let routing = Routing::default();
         let targets = Targets::default();
-        targets.bind(5, midi::target_key(&Target { input: channels[0].key.clone(), param: Param::Volume }));
+        targets.bind(cc(5), midi::target_key(&Target { input: channels[0].key.clone(), param: Param::Volume }));
 
         let rows = build_channel_rows(&channels, &routing, &targets);
         assert_eq!(rows.len(), 1, "the live row covers it already, no separate phantom row");
@@ -2477,7 +2493,7 @@ mod tests {
         // of whatever real MIDI ports happen to be connected.
         let known = HashMap::from([(
             "definitely-not-a-real-controller-xyz".to_string(),
-            HashMap::from([("input:Mic:volume".to_string(), 5u8)]),
+            HashMap::from([("input:Mic:volume".to_string(), cc(5))]),
         )]);
         let rows = build_controller_rows(&known);
         let row = rows.iter().find(|r| r.name == "definitely-not-a-real-controller-xyz").expect("the known row is still listed");
@@ -2493,17 +2509,21 @@ mod tests {
         let targets = Targets::default();
         let high = midi::target_key(&Target { input: channels[0].key.clone(), param: Param::High });
         let volume = midi::target_key(&Target { input: channels[0].key.clone(), param: Param::Volume });
-        targets.bind(2, high);
-        targets.bind(9, volume);
+        targets.bind(cc(2), high);
+        targets.bind(cc(9), volume);
 
         let rows = build_channel_rows(&channels, &routing, &targets);
-        assert_eq!(rows[0].midi, [Some(2), None, None, Some(9)], "High/Mid/Low/Volume, in that order");
+        assert_eq!(rows[0].midi, [Some(cc(2)), None, None, Some(cc(9))], "High/Mid/Low/Volume, in that order");
     }
 
     #[test]
     fn midi_summary_marks_an_unmapped_param_with_a_dash() {
-        assert_eq!(midi_summary(&[Some(2), None, None, Some(9)]), "MIDI  H:2  M:—  L:—  V:9");
+        assert_eq!(midi_summary(&[Some(cc(2)), None, None, Some(cc(9))]), "MIDI ch2  H:2  M:—  L:—  V:9", "one shared channel, shown once");
         assert_eq!(midi_summary(&[None, None, None, None]), "MIDI  H:—  M:—  L:—  V:—");
+        let other = MidiKey::from_message(0xB4, 3);
+        assert_eq!(midi_summary(&[Some(cc(2)), Some(other), None, None]), "MIDI  H:2 ch2  M:3 ch5  L:—  V:—", "mixed: per knob");
+        let legacy = MidiKey::any_channel(7);
+        assert_eq!(midi_summary(&[Some(legacy), None, None, None]), "MIDI  H:7  M:—  L:—  V:—", "pre-channel mappings read as before");
     }
 
     #[test]
@@ -2514,13 +2534,13 @@ mod tests {
         // A deck that isn't running, mapped only on this (not-in-use)
         // controller — the live `Targets` above know nothing about it.
         let gone_volume = midi::target_key(&Target { input: entry("odj-deck-2", "Deck 2").key, param: Param::Volume });
-        let saved = HashMap::from([(deck_low.clone(), 7), (gone_volume.clone(), 9)]);
+        let saved = HashMap::from([(deck_low.clone(), cc(7)), (gone_volume.clone(), cc(9))]);
 
         let mapping = build_controller_mapping_rows(&rows, &saved);
         assert_eq!(mapping.len(), 8, "4 params each for Deck 1 and the phantom Deck 2");
         assert_eq!(mapping[0].label, "Deck 1 High", "strip order, top to bottom");
-        assert!(mapping.iter().any(|r| r.label == "Deck 1 Low" && r.target == deck_low && r.cc == Some(7)));
-        assert!(mapping.iter().any(|r| r.label == "Deck 2 Volume" && r.target == gone_volume && r.cc == Some(9)));
+        assert!(mapping.iter().any(|r| r.label == "Deck 1 Low" && r.target == deck_low && r.cc == Some(cc(7))));
+        assert!(mapping.iter().any(|r| r.label == "Deck 2 Volume" && r.target == gone_volume && r.cc == Some(cc(9))));
         assert_eq!(mapping.iter().filter(|r| r.cc.is_none()).count(), 6);
     }
 
@@ -2529,11 +2549,11 @@ mod tests {
         let key = entry("mic", "Mic").key;
         let targets = Targets::default();
         let bound = midi::target_key(&Target { input: key.clone(), param: Param::Low });
-        targets.bind(5, bound.clone());
+        targets.bind(cc(5), bound.clone());
 
         let rows = build_param_rows(&key, &targets);
         assert_eq!(rows.len(), 4);
-        assert!(rows.iter().any(|r| r.label == "Low" && r.target == bound && r.cc == Some(5)));
+        assert!(rows.iter().any(|r| r.label == "Low" && r.target == bound && r.cc == Some(cc(5))));
         assert_eq!(rows.iter().filter(|r| r.cc.is_none()).count(), 3);
     }
 
@@ -2717,7 +2737,7 @@ mod tests {
         let channels =
             [deck_channel("odj-deck-1", "Deck 1"), deck_channel("odj-sampler", "Sampler"), input_channel("mic", "Vocal Mic"), unavailable];
         dump_screenshot("mixer", 120, 40, |f| {
-            draw_mixer(f, &channels, 0, 3, Some(42), &routing, Some("Could not connect Audio Interface: device busy"), true);
+            draw_mixer(f, &channels, 0, 3, Some(cc(42)), &routing, Some("Could not connect Audio Interface: device busy"), true);
         });
     }
 

@@ -2489,7 +2489,7 @@ mod tests {
         press(&mut app, KeyCode::Tab, false);
         assert_eq!(app.settings_screen.tab, SettingsTab::Midi);
 
-        app.midi.config.set_pad_notes_for("zzz-not-a-real-pad".into(), [36; odj_core::pad_midi::PADS]);
+        app.midi.config.set_pad_notes_for("zzz-not-a-real-pad".into(), [Some(odj_core::midi::MidiKey::any_channel(36)); odj_core::pad_midi::PADS]);
         app.midi.selected = app.midi.rows().iter().position(|r| r.name == "zzz-not-a-real-pad").expect("listed");
         press(&mut app, KeyCode::Char('c'), false);
         assert_eq!(app.midi.pad_config.as_deref(), Some("zzz-not-a-real-pad"));

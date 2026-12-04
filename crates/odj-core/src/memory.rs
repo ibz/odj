@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::grid::BeatGrid;
+use crate::midi::MidiKey;
 use crate::track::Track;
 
 const VERSION: u32 = 1;
@@ -178,10 +179,11 @@ pub struct Settings {
     pub sampler_midi_last: Option<String>,
     /// Each pad's learned MIDI note, per device:
     /// `sampler_midi_controllers[name][pad]` for pad index `pad` (0-15).
-    /// The values use `0` as the "not learned" sentinel for pads that were
-    /// never pressed during [`learn_pad_notes`]. odj-sampler.
+    /// A pad that was never learned has no entry. Each note is a
+    /// [`MidiKey`], read from a bare number (any channel) in files saved
+    /// before channels were recorded. odj-sampler.
     #[serde(default)]
-    pub sampler_midi_controllers: HashMap<String, std::collections::HashMap<usize, u8>>,
+    pub sampler_midi_controllers: HashMap<String, HashMap<usize, MidiKey>>,
     /// Every MIDI controller odj-mixer's ever learned knob mappings
     /// for, keyed by its stable name (see `odj_core::midi::stable_name`
     /// — not its connection-order port id, which can change across a
@@ -190,7 +192,7 @@ pub struct Settings {
     /// shared one used to be), so switching controllers doesn't mix up
     /// what's mapped on one with another. odj-mixer.
     #[serde(default)]
-    pub mixer_midi_controllers: HashMap<String, HashMap<String, u8>>,
+    pub mixer_midi_controllers: HashMap<String, HashMap<String, MidiKey>>,
     /// The controller odj-mixer used last, by the same stable name
     /// `mixer_midi_controllers` is keyed by — if it, or any other
     /// known controller, is still plugged in at startup, it's used
@@ -207,7 +209,7 @@ pub struct Settings {
     /// `sampler_midi_controllers` — shared by every deck (how a device
     /// numbers its pads doesn't depend on which deck uses it). A pad
     /// calls the memory point with its own number. odj-player.
-    pub player_midi_controllers: HashMap<String, HashMap<usize, u8>>,
+    pub player_midi_controllers: HashMap<String, HashMap<usize, MidiKey>>,
     /// Hardware inputs added to the mix, by their stable device key (see
     /// `odj_mixer::devices::device_key_string` — not a display label,
     /// which can change) — restored at startup so a previous session's

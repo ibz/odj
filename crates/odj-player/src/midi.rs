@@ -83,7 +83,7 @@ mod tests {
         }
         let mut one = load(201);
         one.last = Some("zzz Pad A".into());
-        one.set_pad_notes_for("zzz Pad A".into(), [36; odj_core::pad_midi::PADS]);
+        one.set_pad_notes_for("zzz Pad A".into(), [Some(odj_core::midi::MidiKey::from_message(0x90, 36)); odj_core::pad_midi::PADS]);
         save(201, &one).unwrap();
         let mut two = load(202);
         assert_eq!(two.last, None, "deck 202 didn't pick a device");

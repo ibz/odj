@@ -59,8 +59,8 @@ mod tests {
     use super::*;
     use crate::kits;
 
-    fn default_pad_notes() -> [u8; PADS] {
-        std::array::from_fn(|i| 36 + i as u8)
+    fn default_pad_notes() -> odj_core::pad_midi::PadNotes {
+        std::array::from_fn(|i| Some(odj_core::midi::MidiKey::from_message(0x90, 36 + i as u8)))
     }
 
     /// Isolates both settings-file env vars together — the config now

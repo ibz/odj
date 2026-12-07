@@ -1,7 +1,8 @@
 //! App state and key handling: a list of crates, drilled into one at a
-//! time to manage its tracks — download new ones (still via yt-dlp into
-//! `~/Downloads`, now also registered into the crate) or add existing
-//! files/directories from a configured music folder.
+//! time to manage its tracks — download new ones (from YouTube via
+//! yt-dlp, or MP3s scraped from a website, into `~/Downloads`, and
+//! registered into the crate) or add existing files/directories from a
+//! configured music folder.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use odj_core::track;
 
 use crate::queue::{DownloadWorker, QueueItem, Status};
 use crate::search::{self, Fetcher, SearchResult, search_in_background};
+use crate::web;
 
 /// Two presses on the same track within this window confirm removing its
 /// metadata — same window odj-player's own loop-memory delete uses.
@@ -239,9 +241,30 @@ fn crate_track_for(path: &Path, d: track::Decoded) -> CrateTrack {
     CrateTrack { id: d.id, path: path.to_path_buf(), title: d.title, artist: d.artist, youtube_url: None }
 }
 
-/// Search/queue/download, nested under whichever crate opened it — the
-/// same three-pane flow this tool used to be entirely, just reused one
-/// level down. Still always downloads into the fixed `~/Downloads`.
+/// Where a [`Download`] screen finds its tracks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Searching YouTube, downloading through yt-dlp.
+    YouTube,
+    /// The MP3s on a web page, its URL typed in place of a search (see
+    /// `crate::web`).
+    Web,
+}
+
+/// Picking a website to download MP3s from: the presets
+/// (`web::PRESETS`), then a last row for typing any page's URL.
+pub struct SitePicker {
+    pub crate_dir: PathBuf,
+    pub selected: usize,
+}
+
+impl SitePicker {
+    /// The rows: each preset, then "another website".
+    pub fn rows() -> usize {
+        web::PRESETS.len() + 1
+    }
+}
+
 /// How a search result relates to this crate and `~/Downloads` already —
 /// shown as a marker in the results list, and decides what `Enter`/queuing
 /// it actually does.
@@ -258,14 +281,22 @@ pub enum ResultMark {
     AlreadyDownloaded(PathBuf),
 }
 
+/// Search/queue/download, nested under whichever crate opened it — the
+/// same three-pane flow this tool used to be entirely, just reused one
+/// level down, for YouTube or a website (`source`). Always downloads
+/// into the fixed `~/Downloads`.
 pub struct Download {
     pub crate_dir: PathBuf,
+    pub source: Source,
     fetcher: Arc<dyn Fetcher>,
     downloads_dir: PathBuf,
     /// YouTube URLs this crate's tracks already carry — kept in sync as
     /// downloads finish, so results reflect it live without reopening
     /// this screen.
     crate_youtube_urls: HashSet<String>,
+    /// This crate's tracks' files, likewise — how a website's MP3 is
+    /// known to be in the crate, having no YouTube URL to go by.
+    crate_paths: HashSet<PathBuf>,
     pub query: String,
     pub results: Vec<SearchResult>,
     pub searching: bool,
@@ -285,13 +316,19 @@ pub struct Download {
 }
 
 impl Download {
-    fn start(crate_dir: PathBuf, fetcher: Arc<dyn Fetcher>, downloads_dir: PathBuf, crate_youtube_urls: HashSet<String>) -> Self {
+    fn start(crate_dir: PathBuf, source: Source, fetcher: Arc<dyn Fetcher>, downloads_dir: PathBuf) -> Self {
         let worker = DownloadWorker::start(fetcher.clone(), downloads_dir.clone());
+        let music_dirs = memory::load_settings().music_dirs;
+        let tracks = crates::list_tracks(&Crate::tracks_file(&crate_dir), &music_dirs);
+        let crate_youtube_urls = tracks.iter().filter_map(|t| t.youtube_url.clone()).collect();
+        let crate_paths = tracks.into_iter().map(|t| t.path).collect();
         Self {
             crate_dir,
+            source,
             fetcher,
             downloads_dir,
             crate_youtube_urls,
+            crate_paths,
             query: String::new(),
             results: Vec::new(),
             searching: false,
@@ -310,12 +347,13 @@ impl Download {
     /// How `r` relates to this crate and `~/Downloads` already — see
     /// `ResultMark`.
     pub fn mark_for(&self, r: &SearchResult) -> ResultMark {
-        if self.crate_youtube_urls.contains(&r.url) {
-            ResultMark::InCrate
-        } else if let Some(path) = search::find_downloaded(&self.downloads_dir, &r.id) {
-            ResultMark::AlreadyDownloaded(path)
-        } else {
-            ResultMark::None
+        if self.source == Source::YouTube && self.crate_youtube_urls.contains(&r.url) {
+            return ResultMark::InCrate;
+        }
+        match search::find_downloaded(&self.downloads_dir, &r.id) {
+            Some(path) if self.crate_paths.contains(&path) => ResultMark::InCrate,
+            Some(path) => ResultMark::AlreadyDownloaded(path),
+            None => ResultMark::None,
         }
     }
 
@@ -386,19 +424,29 @@ impl Download {
     /// one field, so either order is actually safe, but this one writes
     /// the real metadata first regardless. Tracks `url` as now-in-this-
     /// crate on success, so a later search doesn't offer it again.
+    ///
+    /// A website's MP3 gets no YouTube URL, and when it carries no title
+    /// tag of its own (so its title would be its file name, id and all),
+    /// takes the title it was listed under.
     fn register(&mut self, title: &str, url: &str, path: &Path) -> String {
         let d = match track::decode(path) {
             Ok(d) => d,
             Err(e) => return format!("Downloaded {title}, but could not read it: {e}"),
         };
-        let t = crate_track_for(path, d);
+        let mut t = crate_track_for(path, d);
+        if self.source == Source::Web && path.file_stem().is_some_and(|stem| t.title == stem.to_string_lossy()) {
+            t.title = title.to_string();
+        }
         let tracks_dir = Crate::tracks_file(&self.crate_dir);
         let music_dirs = memory::load_settings().music_dirs;
         if let Err(e) = crates::register_track(&tracks_dir, &music_dirs, &t) {
             return format!("Downloaded {title}, but could not register it: {e}");
         }
-        let _ = crates::set_youtube_url(&tracks_dir, &music_dirs, &t, Some(url.to_string()));
-        self.crate_youtube_urls.insert(url.to_string());
+        if self.source == Source::YouTube {
+            let _ = crates::set_youtube_url(&tracks_dir, &music_dirs, &t, Some(url.to_string()));
+            self.crate_youtube_urls.insert(url.to_string());
+        }
+        self.crate_paths.insert(path.to_path_buf());
         format!("Added \"{title}\" to the crate")
     }
 
@@ -450,11 +498,32 @@ impl Download {
         self.search_rx = Some(search_in_background(self.fetcher.clone(), query));
     }
 
-    /// Queues the selected result — unless it's already in this crate
-    /// (nothing to do), or a file for it already sits in `~/Downloads`
-    /// (registered directly instead, no download needed at all).
+    /// Queues the selected result — see [`Self::enqueue`].
     fn enqueue_selected(&mut self) -> Option<String> {
         let result = self.results.get(self.selected_result)?.clone();
+        self.enqueue(result)
+    }
+
+    /// Queues every result not already in the crate or the queue — a
+    /// website's whole list at once.
+    fn enqueue_all(&mut self) -> String {
+        let queued: HashSet<String> = self.queue.iter().map(|q| q.url.clone()).collect();
+        let todo: Vec<SearchResult> =
+            self.results.iter().filter(|r| !queued.contains(&r.url) && self.mark_for(r) != ResultMark::InCrate).cloned().collect();
+        let n = todo.len();
+        for r in todo {
+            self.enqueue(r);
+        }
+        match n {
+            0 => "Nothing left to queue: all in the crate or queued already".to_string(),
+            n => format!("Queued {n} track{}", if n == 1 { "" } else { "s" }),
+        }
+    }
+
+    /// Queues `result` — unless it's already in this crate (nothing to
+    /// do), or a file for it already sits in `~/Downloads` (registered
+    /// directly instead, no download needed at all).
+    fn enqueue(&mut self, result: SearchResult) -> Option<String> {
         match self.mark_for(&result) {
             ResultMark::InCrate => Some(format!("\"{}\" is already in this crate", result.title)),
             ResultMark::AlreadyDownloaded(path) => {
@@ -506,12 +575,15 @@ pub enum Screen {
     /// Typing a new crate's name.
     NamingCrate(String),
     Crate(CrateDetail),
+    PickingSite(SitePicker),
     Downloading(Download),
     AddingExisting(AddExisting),
 }
 
 pub struct App {
     fetcher: Arc<dyn Fetcher>,
+    /// How a website's MP3s are found and downloaded (`web::WebFetcher`).
+    web: Arc<dyn Fetcher>,
     downloads_dir: PathBuf,
     pub screen: Screen,
     status: Option<(String, Instant)>,
@@ -519,8 +591,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(fetcher: Arc<dyn Fetcher>, downloads_dir: PathBuf) -> Self {
-        Self { fetcher, downloads_dir, screen: Screen::Crates(CrateList::load()), status: None, quit: false }
+    pub fn new(fetcher: Arc<dyn Fetcher>, web: Arc<dyn Fetcher>, downloads_dir: PathBuf) -> Self {
+        Self { fetcher, web, downloads_dir, screen: Screen::Crates(CrateList::load()), status: None, quit: false }
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -581,6 +653,7 @@ impl App {
             Screen::Crates(_) => self.crate_list_key(key),
             Screen::NamingCrate(_) => self.naming_crate_key(key),
             Screen::Crate(_) => self.crate_detail_key(key),
+            Screen::PickingSite(_) => self.picking_site_key(key.code),
             Screen::Downloading(_) => self.downloading_key(key),
             Screen::AddingExisting(_) => self.adding_existing_key(key),
         }
@@ -720,6 +793,7 @@ impl App {
             }
             KeyCode::Char('x') | KeyCode::Delete => self.delete_selected_track(),
             KeyCode::Char('d') => self.open_download(),
+            KeyCode::Char('w') => self.open_site_picker(),
             KeyCode::Char('a') => self.open_adding_existing(),
             _ => {}
         }
@@ -756,8 +830,36 @@ impl App {
     fn open_download(&mut self) {
         let Screen::Crate(c) = &self.screen else { return };
         let crate_dir = c.dir.clone();
-        let crate_youtube_urls: HashSet<String> = c.tracks().iter().filter_map(|t| t.youtube_url.clone()).collect();
-        self.screen = Screen::Downloading(Download::start(crate_dir, self.fetcher.clone(), self.downloads_dir.clone(), crate_youtube_urls));
+        self.screen = Screen::Downloading(Download::start(crate_dir, Source::YouTube, self.fetcher.clone(), self.downloads_dir.clone()));
+    }
+
+    fn open_site_picker(&mut self) {
+        let Screen::Crate(c) = &self.screen else { return };
+        self.screen = Screen::PickingSite(SitePicker { crate_dir: c.dir.clone(), selected: 0 });
+    }
+
+    // --- Picking a website -----------------------------------------------------
+
+    /// A preset opens the download screen already reading its page; the
+    /// last row opens it with the URL box empty, to type one into.
+    fn picking_site_key(&mut self, code: KeyCode) {
+        let Screen::PickingSite(p) = &mut self.screen else { return };
+        match code {
+            KeyCode::Up => p.selected = p.selected.saturating_sub(1),
+            KeyCode::Down => p.selected = (p.selected + 1).min(SitePicker::rows() - 1),
+            KeyCode::Esc => self.back_to_crate(),
+            KeyCode::Enter | KeyCode::Right => {
+                let (crate_dir, preset) = (p.crate_dir.clone(), web::PRESETS.get(p.selected));
+                let mut d = Download::start(crate_dir, Source::Web, self.web.clone(), self.downloads_dir.clone());
+                if let Some(preset) = preset {
+                    d.query = preset.url.to_string();
+                    d.search();
+                    self.set_status(format!("Reading {}…", preset.name));
+                }
+                self.screen = Screen::Downloading(d);
+            }
+            _ => {}
+        }
     }
 
     fn open_adding_existing(&mut self) {
@@ -773,6 +875,7 @@ impl App {
     /// list — reloaded fresh, so anything just registered shows up.
     fn back_to_crate(&mut self) {
         let dir = match &self.screen {
+            Screen::PickingSite(p) => p.crate_dir.clone(),
             Screen::Downloading(d) => d.crate_dir.clone(),
             Screen::AddingExisting(a) => a.crate_dir.clone(),
             _ => return,
@@ -828,6 +931,11 @@ impl App {
                 if let Some(msg) = d.activate() {
                     self.set_status(msg);
                 }
+            }
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) && d.source == Source::Web => {
+                let Screen::Downloading(d) = &mut self.screen else { return };
+                let msg = d.enqueue_all();
+                self.set_status(msg);
             }
             KeyCode::Delete if d.focus == Focus::Queue => self.remove_selected_download(),
             KeyCode::Char('x') if d.focus == Focus::Queue => self.remove_selected_download(),
@@ -1013,7 +1121,7 @@ mod tests {
     }
 
     fn app(fetcher: Arc<dyn Fetcher>, downloads_dir: PathBuf) -> App {
-        App::new(fetcher, downloads_dir)
+        App::new(fetcher.clone(), fetcher, downloads_dir)
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -1098,6 +1206,82 @@ mod tests {
             let Screen::Crate(c) = &app.screen else { panic!("Esc with an empty query goes back") };
             assert_eq!(c.tracks().len(), 1);
             assert_eq!(c.tracks()[0].youtube_url.as_deref(), Some("https://example.com/One More Time"));
+        });
+    }
+
+    fn wait_until_read(app: &mut App) {
+        wait_for(app, Duration::from_secs(2), |a| match &a.screen {
+            Screen::Downloading(d) => !d.searching,
+            _ => false,
+        });
+    }
+
+    #[test]
+    fn a_preset_website_is_read_straight_away_and_queue_all_adds_every_mp3() {
+        with_temp_dirs("web-preset", |dir| {
+            let fetcher = Arc::new(FakeFetcher::new(vec![result("Adgam"), result("Pe Lin")]));
+            let mut app = app(fetcher.clone(), dir.join("downloads"));
+            create_crate(&mut app, "Set");
+
+            press(&mut app, KeyCode::Char('w'));
+            assert!(matches!(app.screen, Screen::PickingSite(_)));
+            press(&mut app, KeyCode::Enter); // the first preset
+            let Screen::Downloading(d) = &app.screen else { panic!("a preset opens the download screen") };
+            assert_eq!(d.source, Source::Web);
+            assert_eq!(d.query, web::PRESETS[0].url);
+            assert!(d.searching, "already reading the page");
+            wait_until_read(&mut app);
+
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+            assert!(app.status().is_some_and(|s| s.contains("Queued 2")), "{:?}", app.status());
+            wait_for(&mut app, Duration::from_secs(5), |a| match &a.screen {
+                Screen::Downloading(d) => d.queue.len() == 2 && d.queue.iter().all(|q| matches!(q.status, Status::Done(_))),
+                _ => false,
+            });
+            assert_eq!(fetcher.downloaded.lock().unwrap().len(), 2);
+
+            press(&mut app, KeyCode::Esc); // clears the URL
+            press(&mut app, KeyCode::Esc); // back to the crate
+            let Screen::Crate(c) = &app.screen else { panic!("back in the crate") };
+            let mut titles: Vec<&str> = c.tracks().iter().map(|t| t.title.as_str()).collect();
+            titles.sort();
+            assert_eq!(titles, ["Adgam", "Pe Lin"], "untagged files take the title they were listed under");
+            assert!(c.tracks().iter().all(|t| t.youtube_url.is_none()), "not YouTube tracks");
+
+            // Back again: they're in the crate now, nothing left to queue.
+            press(&mut app, KeyCode::Char('w'));
+            press(&mut app, KeyCode::Enter);
+            wait_until_read(&mut app);
+            let Screen::Downloading(d) = &app.screen else { unreachable!() };
+            assert_eq!(d.mark_for(&d.results[0]), ResultMark::InCrate);
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+            assert!(app.status().is_some_and(|s| s.contains("Nothing left")), "{:?}", app.status());
+        });
+    }
+
+    #[test]
+    fn another_website_opens_an_empty_url_box_and_esc_goes_back() {
+        with_temp_dirs("web-custom", |dir| {
+            let mut app = app(Arc::new(FakeFetcher::new(vec![result("Song")])), dir.join("downloads"));
+            create_crate(&mut app, "Set");
+            press(&mut app, KeyCode::Char('w'));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // stops at the last row
+            press(&mut app, KeyCode::Enter);
+            let Screen::Downloading(d) = &app.screen else { panic!("the download screen") };
+            assert!(d.query.is_empty() && !d.searching && d.focus == Focus::Search);
+            type_str(&mut app, "example.com/music");
+            press(&mut app, KeyCode::Enter);
+            wait_until_read(&mut app);
+            let Screen::Downloading(d) = &app.screen else { unreachable!() };
+            assert_eq!(d.results.len(), 1);
+
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Esc);
+            assert!(matches!(app.screen, Screen::Crate(_)));
+            press(&mut app, KeyCode::Char('w'));
+            press(&mut app, KeyCode::Esc);
+            assert!(matches!(app.screen, Screen::Crate(_)), "Esc leaves the picker for the crate");
         });
     }
 

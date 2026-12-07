@@ -1609,6 +1609,8 @@ dependencies = [
  "anyhow",
  "odj-core",
  "ratatui",
+ "serde_json",
+ "ureq",
  "youtube_dl",
 ]
 

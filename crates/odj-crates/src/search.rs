@@ -208,8 +208,16 @@ pub mod test_util {
                     // tests that register a finished download need
                     // something `odj_core::track::decode` can actually read.
                     let _ = std::fs::create_dir_all(into);
-                    let path = into.join(format!("{}.wav", slug(url)));
-                    odj_core::wav::write_wav(&path, &[0.1, -0.1, 0.2, -0.2], 2, 44_100).map_err(|e| e.to_string())?;
+                    // Named as the real downloads are, the id in brackets
+                    // (see `find_downloaded`): `result`'s ids are its
+                    // URL's last part.
+                    let id = slug(url.rsplit('/').next().unwrap_or(url));
+                    let path = into.join(format!("{} [{id}].wav", slug(url)));
+                    // Different audio for each URL: a crate tells tracks
+                    // apart by a fingerprint of their audio.
+                    let x = url.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b))) % 1000;
+                    let v = 0.1 + x as f32 / 2000.0;
+                    odj_core::wav::write_wav(&path, &[v, -v, 0.2, -0.2], 2, 44_100).map_err(|e| e.to_string())?;
                     Ok(path)
                 }
             }

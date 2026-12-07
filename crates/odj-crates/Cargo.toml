@@ -13,6 +13,8 @@ odj-core.workspace = true
 anyhow.workspace = true
 ratatui.workspace = true
 youtube_dl = "0.10"
+serde_json.workspace = true
+ureq = "3"
 
 [dev-dependencies]
 # Also brings in its `tui::to_ansi` screenshot-dumping helper, shared with

@@ -1,11 +1,12 @@
 //! odj-crates: create and manage odj crates — download new tracks via
-//! yt-dlp, or add existing files/directories from a configured music
-//! folder.
+//! yt-dlp or from a website's MP3s, or add existing files/directories
+//! from a configured music folder.
 
 mod app;
 mod queue;
 mod search;
 mod ui;
+mod web;
 
 use std::io::stdout;
 use std::path::PathBuf;
@@ -22,14 +23,16 @@ use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
 use app::App;
 use search::YtDlp;
+use web::WebFetcher;
 
 fn main() -> Result<()> {
     if std::env::args().nth(1).is_some_and(|a| a == "-h" || a == "--help") {
         println!(
             "usage: odj-crates\n\n\
              Create and manage odj crates. Drill into one to download new \
-             tracks (still into {}, now also registered into the crate) or \
-             add existing files/directories from a configured music folder.",
+             tracks from YouTube or a website's MP3s (into {}, and \
+             registered into the crate) or add existing files/directories \
+             from a configured music folder.",
             downloads_dir().display()
         );
         return Ok(());
@@ -87,7 +90,7 @@ fn restore(enhanced: bool) {
 
 fn run(terminal: &mut DefaultTerminal) -> Result<()> {
     std::fs::create_dir_all(downloads_dir()).ok();
-    let mut app = App::new(Arc::new(YtDlp), downloads_dir());
+    let mut app = App::new(Arc::new(YtDlp), Arc::new(WebFetcher), downloads_dir());
     while !app.quit {
         app.tick();
         terminal.draw(|f| ui::draw(f, &app))?;

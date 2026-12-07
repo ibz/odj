@@ -310,7 +310,21 @@ marked (`✓ … (in crate)`) and queuing it again is a no-op; one that
 isn't in the crate but was already downloaded before (this session, an
 earlier one, or for a different crate) is marked too
 (`⬇ … (already downloaded)`) and queuing it just registers that
-existing file straight away, no re-download. `A` instead browses your
+existing file straight away, no re-download.
+
+`W` downloads MP3s from a website instead. It first offers the sites it
+knows, so far **orientarepanoramica.ro** (its "Sunet" music), then
+**Another website…**, which opens the same screen with an empty URL box:
+type a page's address and press `Enter`. A preset's page is read straight
+away. Every MP3 the page links to (or lists, for a page whose player loads
+its tracks from a JSON list, as the preset's does) shows as a result, with
+its category if the page groups them. `Enter` queues one, `Ctrl+A` queues
+everything not already in the crate. They download one at a time into
+`~/Downloads`, as `Title [id].mp3`, and are registered into the crate,
+marked in the results the same way as YouTube's. Only the one page is
+read: links to other pages aren't followed.
+
+`A` instead browses your
 configured
 music folders (same drill-down browser as odj-player's own Folder tab,
 contained the same way — `Esc`/`Left` goes back up a level, to the

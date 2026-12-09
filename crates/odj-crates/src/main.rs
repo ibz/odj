@@ -1,5 +1,6 @@
 //! odj-crates: create and manage odj crates — download new tracks via
-//! yt-dlp or from a website's MP3s, or add existing files/directories
+//! yt-dlp (a search, or a YouTube or SoundCloud playlist kept in sync)
+//! or from a website's MP3s, or add existing files/directories
 //! from a configured music folder.
 
 mod app;
@@ -30,7 +31,8 @@ fn main() -> Result<()> {
         println!(
             "usage: odj-crates\n\n\
              Create and manage odj crates. Drill into one to download new \
-             tracks from YouTube or a website's MP3s (into {}, and \
+             tracks from YouTube, a synced YouTube or SoundCloud \
+             playlist, or a website's MP3s (into {}, and \
              registered into the crate) or add existing files/directories \
              from a configured music folder.",
             downloads_dir().display()

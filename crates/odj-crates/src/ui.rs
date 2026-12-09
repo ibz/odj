@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use odj_core::crates::Availability;
 
-use crate::app::{App, Focus, ResultMark, Screen, SitePicker, Source};
+use crate::app::{App, Focus, ResultMark, Screen, Source};
 use crate::queue::Status;
 
 const AMBER: Color = Color::Rgb(255, 170, 30);
@@ -44,7 +44,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Crates(_) => draw_crates(f, app),
         Screen::NamingCrate(_) => draw_naming_crate(f, app),
         Screen::Crate(_) => draw_crate_detail(f, app),
-        Screen::PickingSite(_) => draw_picking_site(f, app),
+        Screen::Picking(_) => draw_picking(f, app),
         Screen::Downloading(_) => draw_downloading(f, app),
         Screen::AddingExisting(_) => draw_adding_existing(f, app),
     }
@@ -86,7 +86,7 @@ fn draw_crate_detail(f: &mut Frame, app: &App) {
     let Screen::Crate(c) = &app.screen else { return };
     let [body, footer] = body_and_footer(f.area());
     let items: Vec<ListItem> = if c.tracks().is_empty() {
-        vec![ListItem::new("(no tracks yet — D downloads from YouTube, W from a website, A adds an existing file)").fg(DIM)]
+        vec![ListItem::new("(no tracks yet — D downloads from YouTube, P syncs a playlist, W gets a website's MP3s, A adds an existing file)").fg(DIM)]
     } else {
         c.tracks()
             .iter()
@@ -112,26 +112,40 @@ fn draw_crate_detail(f: &mut Frame, app: &App) {
         f,
         footer,
         app,
-        &[("D", "download"), ("W", "from a website"), ("A", "add existing"), ("X/Del", "remove"), ("Esc", "back")],
+        &[
+            ("D", "download"),
+            ("P", "playlist"),
+            ("W", "from a website"),
+            ("A", "add existing"),
+            ("X/Del", "remove"),
+            ("Esc", "back"),
+        ],
     );
 }
 
-fn draw_picking_site(f: &mut Frame, app: &App) {
-    let Screen::PickingSite(p) = &app.screen else { return };
+fn draw_picking(f: &mut Frame, app: &App) {
+    let Screen::Picking(p) = &app.screen else { return };
     let [body, footer] = body_and_footer(f.area());
-    let items: Vec<ListItem> = crate::web::PRESETS
+    let (title, another) = match p.source {
+        Source::Playlist => ("Sync a playlist: YouTube or SoundCloud", "Another playlist… (paste its URL)"),
+        _ => ("Download MP3s from", "Another website… (type its URL)"),
+    };
+    let items: Vec<ListItem> = p
+        .entries
         .iter()
-        .map(|preset| ListItem::new(Line::from(vec![Span::raw(preset.name), Span::styled(format!("  ·  {}", preset.about), Style::new().fg(DIM))])))
-        .chain(std::iter::once(ListItem::new("Another website… (type its URL)")))
+        .map(|e| ListItem::new(Line::from(vec![Span::raw(e.name.as_str()), Span::styled(format!("  ·  {}", e.about), Style::new().fg(DIM))])))
+        .chain(std::iter::once(ListItem::new(another)))
         .collect();
-    debug_assert_eq!(items.len(), SitePicker::rows());
-    let l = List::new(items)
-        .block(list_block("Download MP3s from"))
-        .highlight_style(Style::new().fg(Color::Black).bg(AMBER))
-        .highlight_symbol("› ");
+    debug_assert_eq!(items.len(), p.rows());
+    let l = List::new(items).block(list_block(title)).highlight_style(Style::new().fg(Color::Black).bg(AMBER)).highlight_symbol("› ");
     let mut state = ListState::default().with_selected(Some(p.selected));
     f.render_stateful_widget(l, body, &mut state);
-    draw_footer(f, footer, app, &[("Enter", "open"), ("Esc", "back")]);
+    let mut hints = vec![("Enter", "open")];
+    if p.source == Source::Playlist && p.selected < p.entries.len() {
+        hints.push(("X/Del", "forget"));
+    }
+    hints.push(("Esc", "back"));
+    draw_footer(f, footer, app, &hints);
 }
 
 fn focused_border(focused: bool) -> Style {
@@ -148,6 +162,8 @@ fn draw_downloading(f: &mut Frame, app: &App) {
         (Source::YouTube, true) => " Search YouTube (searching…) ",
         (Source::Web, false) => " Website: the page's URL ",
         (Source::Web, true) => " Website: the page's URL (reading…) ",
+        (Source::Playlist, false) => " Playlist: its YouTube or SoundCloud URL ",
+        (Source::Playlist, true) => " Playlist: its YouTube or SoundCloud URL (listing…) ",
     };
     let block = Block::bordered().title(title).border_style(focused_border(d.focus == Focus::Search));
     let line = Line::from(vec![Span::raw(d.query.as_str()), Span::styled("▏", Style::new().fg(AMBER))]);
@@ -161,10 +177,14 @@ fn draw_downloading(f: &mut Frame, app: &App) {
     let hints: &[(&str, &str)] = match (d.focus, d.source) {
         _ if d.searching => &[("Esc", "cancel")],
         (Focus::Search, Source::YouTube) => &[("Enter", "search")],
-        (Focus::Search, Source::Web) => &[("Enter", "find MP3s"), ("Ctrl+A", "queue all")],
+        (Focus::Search, Source::Web) => &[("Enter", "find MP3s")],
+        (Focus::Search, Source::Playlist) => &[("Enter", "list it")],
         (Focus::Results, Source::YouTube) => &[("Enter", "add to queue")],
-        (Focus::Results, Source::Web) => &[("Enter", "add to queue"), ("Ctrl+A", "queue all")],
-        (Focus::Queue, _) => &[("x/Del", "remove queued")],
+        (Focus::Results, Source::Web) => &[("Enter", "add to queue"), ("D", "download all")],
+        (Focus::Results, Source::Playlist) => &[("Enter", "add to queue"), ("D", "download what's missing")],
+        (Focus::Queue, Source::YouTube) => &[("x/Del", "remove queued")],
+        (Focus::Queue, Source::Web) => &[("x/Del", "remove queued"), ("D", "download all")],
+        (Focus::Queue, Source::Playlist) => &[("x/Del", "remove queued"), ("D", "download what's missing")],
     };
     let mut all = hints.to_vec();
     all.push(("Tab", "focus"));
@@ -183,7 +203,8 @@ fn duration_label(seconds: Option<f64>) -> String {
 
 fn draw_results(f: &mut Frame, area: Rect, app: &App) {
     let Screen::Downloading(d) = &app.screen else { return };
-    let block = Block::bordered().title(" Results ").border_style(focused_border(d.focus == Focus::Results));
+    let title = if d.looking_up() { " Results (looking up titles…) " } else { " Results " };
+    let block = Block::bordered().title(title).border_style(focused_border(d.focus == Focus::Results));
     if d.searching {
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -195,7 +216,11 @@ fn draw_results(f: &mut Frame, area: Rect, app: &App) {
         ])
         .areas(inner);
         let frame = SPINNER[(d.spinner / 5) as usize % SPINNER.len()];
-        let doing = if d.source == Source::Web { "Reading the page…" } else { "Searching…" };
+        let doing = match d.source {
+            Source::YouTube => "Searching…",
+            Source::Web => "Reading the page…",
+            Source::Playlist => "Listing the playlist…",
+        };
         f.render_widget(
             Paragraph::new(Line::styled(format!("{frame} {doing}"), Style::new().fg(AMBER)))
                 .alignment(Alignment::Center),
@@ -211,6 +236,7 @@ fn draw_results(f: &mut Frame, area: Rect, app: &App) {
         let empty = match d.source {
             Source::YouTube => "(no results yet — type and press Enter)",
             Source::Web => "(no MP3s yet — type a page's URL and press Enter)",
+            Source::Playlist => "(nothing listed yet — paste a playlist's URL and press Enter)",
         };
         vec![ListItem::new(empty).fg(DIM)]
     } else {
@@ -218,7 +244,9 @@ fn draw_results(f: &mut Frame, area: Rect, app: &App) {
             .iter()
             .map(|r| {
                 let line = match (d.source, r.channel.as_deref()) {
-                    (Source::YouTube, channel) => format!("{}  ·  {} · {}", r.title, channel.unwrap_or("?"), duration_label(r.duration)),
+                    // A flat SoundCloud listing has neither: just the title.
+                    (Source::Playlist, None) if r.duration.is_none() => r.title.clone(),
+                    (Source::YouTube | Source::Playlist, channel) => format!("{}  ·  {} · {}", r.title, channel.unwrap_or("?"), duration_label(r.duration)),
                     // A website's tracks have no duration until
                     // downloaded; their category, if the page groups them.
                     (Source::Web, Some(group)) => format!("{}  ·  {group}", r.title),
@@ -227,6 +255,8 @@ fn draw_results(f: &mut Frame, area: Rect, app: &App) {
                 match d.mark_for(r) {
                     ResultMark::InCrate => ListItem::new(format!("✓ {line}  (in crate)")).fg(GREEN),
                     ResultMark::AlreadyDownloaded(_) => ListItem::new(format!("⬇ {line}  (already downloaded)")).fg(AMBER),
+                    // Not its real title yet: dimmed until it's looked up.
+                    ResultMark::None if r.title_guessed => ListItem::new(line).fg(DIM),
                     ResultMark::None => ListItem::new(line),
                 }
             })

@@ -163,7 +163,7 @@ fn scrape_html(page: &str, body: &str, found: &mut Vec<SearchResult>) {
 }
 
 fn result(url: String, title: String, group: Option<&str>) -> SearchResult {
-    SearchResult { id: id_of(&url), title, url, channel: group.map(str::to_string), duration: None }
+    SearchResult { id: id_of(&url), title, title_guessed: false, url, channel: group.map(str::to_string), duration: None }
 }
 
 /// Whether `link` names an MP3 file, whatever follows a `?` or `#`.
@@ -276,7 +276,7 @@ fn title_of(url: &str) -> String {
 
 /// A short id for `url` that stays the same from one run to the next, put
 /// in brackets in the downloaded file's name (see [`file_name`]) so
-/// `search::find_downloaded` spots a file downloaded before, as it does
+/// `Download::mark_for` spots a file downloaded before, as it does
 /// yt-dlp's.
 pub fn id_of(url: &str) -> String {
     // FNV-1a, 64 bits.

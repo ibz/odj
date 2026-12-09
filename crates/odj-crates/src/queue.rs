@@ -26,6 +26,10 @@ pub struct QueueItem {
     /// Identifies this item across the channel back from the download
     /// worker; stable even as items are removed and indices shift.
     pub seq: u64,
+    /// The track's own id (its result's): how the same track is known in
+    /// the queue even when it's listed under another URL, as a
+    /// SoundCloud track can be.
+    pub id: String,
     pub title: String,
     pub url: String,
     pub status: Status,

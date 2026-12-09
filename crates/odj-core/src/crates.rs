@@ -52,6 +52,11 @@ impl Crate {
         dir.join("kits")
     }
 
+    /// The playlists this crate is synced from — see [`Playlist`].
+    pub fn playlists_file(dir: &Path) -> PathBuf {
+        dir.join("playlists.json")
+    }
+
     /// This crate's directory name under [`crates_root`] — what
     /// `Settings.active_crates` stores, resolved back with
     /// `crates_root().join(slug)`. Not `name`, which is a separate,
@@ -229,6 +234,53 @@ pub fn set_youtube_url(tracks_file: &Path, music_dirs: &[PathBuf], track: &Crate
     write_tracks_file(tracks_file, file)
 }
 
+const PLAYLISTS_FILE_VERSION: u32 = 1;
+
+/// A playlist (YouTube, SoundCloud, or anything else yt-dlp lists) this
+/// crate downloads from, remembered so it can be synced again: listed
+/// afresh, with only the tracks not already here downloaded. Kept in the
+/// crate itself ([`Crate::playlists_file`]), so it travels with it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Playlist {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PlaylistsFile {
+    version: u32,
+    #[serde(default)]
+    playlists: Vec<Playlist>,
+}
+
+/// The crate at `dir`'s playlists, in the order they were first added.
+pub fn list_playlists(dir: &Path) -> Vec<Playlist> {
+    read_json::<PlaylistsFile>(&Crate::playlists_file(dir)).unwrap_or_default().playlists
+}
+
+/// Adds `playlist`, or renames the one already there with its URL.
+pub fn remember_playlist(dir: &Path, playlist: Playlist) -> io::Result<()> {
+    let mut playlists = list_playlists(dir);
+    match playlists.iter_mut().find(|p| p.url == playlist.url) {
+        Some(p) if *p == playlist => return Ok(()),
+        Some(p) => p.name = playlist.name,
+        None => playlists.push(playlist),
+    }
+    write_playlists(dir, playlists)
+}
+
+/// Drops the playlist with `url`: the tracks downloaded from it stay.
+pub fn forget_playlist(dir: &Path, url: &str) -> io::Result<()> {
+    let mut playlists = list_playlists(dir);
+    playlists.retain(|p| p.url != url);
+    write_playlists(dir, playlists)
+}
+
+fn write_playlists(dir: &Path, playlists: Vec<Playlist>) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    write_json(&Crate::playlists_file(dir), &PlaylistsFile { version: PLAYLISTS_FILE_VERSION, playlists })
+}
+
 /// Rewrites just `path` for `id` — the self-healing step once a
 /// `library_index::LibraryIndex` fallback finds a track `resolve`
 /// couldn't on its own. A no-op if there's no existing entry for `id`.
@@ -380,6 +432,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("odj-crates-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn playlists_are_remembered_renamed_and_forgotten_by_url() {
+        let dir = temp_dir("playlists");
+        assert!(list_playlists(&dir).is_empty());
+        let a = Playlist { name: "A".into(), url: "https://a".into() };
+        let b = Playlist { name: "B".into(), url: "https://b".into() };
+        remember_playlist(&dir, a.clone()).unwrap();
+        remember_playlist(&dir, b.clone()).unwrap();
+        remember_playlist(&dir, Playlist { name: "A renamed".into(), url: "https://a".into() }).unwrap();
+        assert_eq!(list_playlists(&dir), vec![Playlist { name: "A renamed".into(), url: "https://a".into() }, b.clone()]);
+        forget_playlist(&dir, "https://a").unwrap();
+        assert_eq!(list_playlists(&dir), vec![b]);
     }
 
     #[test]

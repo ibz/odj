@@ -10,7 +10,8 @@ now mixed and MIDI-mappable in software, no cables to run.
 - **odj-player**, a DJ player inspired by Pioneer CDJ decks.
 - **odj-sampler**, which plays the cues stored by odj-player from 16 pads.
 - **odj-crates**, which creates and manages crates: download tracks via
-  YouTube search, or add existing files, straight into one.
+  YouTube search, sync YouTube or SoundCloud playlists, or add existing
+  files, straight into one.
 - **odj-mixer**, which finds every running deck and the sampler on its own
   and mixes them in, plus any sound-card input — a turntable, synth, drum
   machine or mic — with MIDI-mappable Volume, Trim, 3-band EQ and
@@ -43,8 +44,8 @@ now mixed and MIDI-mappable in software, no cables to run.
 - **16-pad sampler** — plays your stored cues from 16 pads, organized into
   swappable kits, triggerable from the keyboard or MIDI.
 - **Crates** — a curated, git-friendly set of tracks: create one and
-  populate it from odj-crates, by downloading via YouTube search or
-  adding existing files, then play MP3, FLAC, WAV, OGG/Vorbis, AAC/M4A
+  populate it from odj-crates, by downloading via YouTube search or a
+  synced playlist, or adding existing files, then play MP3, FLAC, WAV, OGG/Vorbis, AAC/M4A
   and AIFF — with video, if the track has one and `ffmpeg` is installed.
 
 ```
@@ -318,11 +319,33 @@ knows, so far **orientarepanoramica.ro** (its "Sunet" music), then
 type a page's address and press `Enter`. A preset's page is read straight
 away. Every MP3 the page links to (or lists, for a page whose player loads
 its tracks from a JSON list, as the preset's does) shows as a result, with
-its category if the page groups them. `Enter` queues one, `Ctrl+A` queues
+its category if the page groups them. `Enter` queues one, `D` queues
 everything not already in the crate. They download one at a time into
 `~/Downloads`, as `Title [id].mp3`, and are registered into the crate,
 marked in the results the same way as YouTube's. Only the one page is
 read: links to other pages aren't followed.
+
+`P` syncs a YouTube or SoundCloud playlist (or anything else `yt-dlp`
+lists, such as a channel or an artist's tracks) into the crate. It
+first offers the playlists this crate has synced before, then **Another
+playlist…**: paste its URL and press `Enter`. The playlist is listed
+(flat, so a few seconds even for hundreds of tracks) and remembered by
+the crate, in its `playlists.json`, under the playlist's own name. The
+status line says how many of its tracks aren't in the crate yet, and
+`D` gets just those: a track already in the crate is skipped, one
+already in `~/Downloads` is registered without downloading it again, and
+the rest download one at a time as with `D`. Syncing again later picks
+up only what was added since. It's one way: nothing is ever removed from
+the crate or from disk, even when it's gone from the playlist. A track
+counts as in the crate by its YouTube URL, or by the id `yt-dlp` puts in
+brackets in the file's name, so a file moved out of `~/Downloads` is
+still recognized if it keeps its name. `X`/`Delete` on a saved playlist
+forgets it, leaving its tracks in the crate. SoundCloud tracks come as
+`yt-dlp` gets them without an account: a Go+ track is only its 30-second
+preview. A flat SoundCloud listing has no titles (past the first few,
+not even a readable link), so each track first shows a stand-in, dimmed,
+while its real title, artist and length are looked up in the background,
+four `yt-dlp`s at a time: about 15 seconds for 50 tracks.
 
 `A` instead browses your
 configured

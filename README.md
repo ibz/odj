@@ -423,12 +423,52 @@ odj-player's own live screen, the footer's contextual keys sit on the
 left and the globals (`` ` `` settings, `?` help, `Ctrl+C` quit) stay
 pinned to the right.
 
-`R` starts or stops recording the mixed main output to a timestamped
-WAV file under `~/.local/share/odj/recordings/`, streamed to disk as it
-records rather than held in memory — a `● REC` badge and elapsed time
-show in the footer while it's running. Switching the main output from
-Settings while recording stops it first, since the switch tears down
-and reconnects every route.
+`R` opens the multi-track recorder: 8 tracks, each recording one of
+the channels being mixed, played back together against one shared
+playhead, then bounced down to a single stereo WAV file.
+
+- `↑`/`↓` picks a track, and `Enter` assigns it a channel from those
+  being mixed (`X` there clears it).
+- `S` cycles the track between **Play**, **Mute** and **Record**
+  (`Shift+S` backwards). A Play track mixes its earlier take back in, in
+  time with the others.
+- `Space` plays or pauses the shared transport, which starts over from
+  0 once it reaches the end of the longest Play track. `R` starts or
+  stops capturing every Record-armed track. `X` stops, and once stopped,
+  rewinds to 0. Holding `←`/`→` scrubs the playhead, audibly, at 4×
+  (`Shift`: 20×).
+- `B` bounces every Play-armed track down to one new stereo WAV file.
+- `M` goes back to the mixer.
+
+While the recorder is open, a channel assigned to a Muted or Play track
+isn't heard live, so it doesn't double its own take; leaving it brings
+every channel back. A capture keeps going on the mixer screen too, with
+`● REC` in the footer. Each take is streamed to disk as it records,
+not held in memory, as
+`~/.local/share/odj/multitrack-recorder/track-<n>.wav`; recording a track
+again replaces its take. Bounces land alongside, timestamped as
+`bounce-<date>-<time>.wav`. The tracks, their channels and the playhead
+are kept across a restart, but recording never resumes on its own.
+Switching the main output or the buffer size in Settings stops the
+recorder first, since that reconnects every channel.
+
+`B` broadcasts the mix live to an Icecast or SHOUTcast server, as MP3:
+exactly what the main output plays, faders, EQ and crossfader included.
+Where to is set in Settings' **Broadcast** tab: the kind of server, its
+host and port, the mount point and source user (Icecast only; `source`
+is almost always right), the password, the stream's name, description
+and genre as listeners see them, the bitrate (96 to 320 kbit/s) and
+whether the server may list it publicly. `Enter` edits a field, `←`/`→`
+changes a choice, and `B` starts or stops it from there too. For
+SHOUTcast, give the listeners' port: the source connects to the one
+after it, as v1 does and v2 (DNAS) takes. While it's on, the footer
+shows `● ON AIR` and for how long, and the Broadcast tab how much has
+been sent. A connection that drops, or a server that refuses it, is
+tried again every 5 seconds until it's stopped, and the reason shows
+once in the status line. The mix in the meantime is dropped, not held
+back, so it comes back live. The MP3 is encoded by `ffmpeg` (with LAME,
+as the usual builds have), so it must be installed. The password is
+saved in plain text in odj's settings file, like everything else there.
 
 Picking a MIDI controller at startup needs no picker either, the same
 way the main output doesn't: every controller odj-mixer's ever learned

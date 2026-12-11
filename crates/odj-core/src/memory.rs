@@ -149,6 +149,57 @@ pub struct RecentTrack {
 /// machine or card can't keep up with it.
 pub const DEFAULT_MIXER_BUFFER_FRAMES: u32 = 128;
 
+/// Which kind of streaming server odj-mixer broadcasts to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BroadcastServer {
+    #[default]
+    Icecast,
+    /// SHOUTcast v1, or v2 (DNAS) taking a v1 source, as it does.
+    Shoutcast,
+}
+
+/// Where and how odj-mixer broadcasts its mix (see its `broadcast.rs`).
+/// The password is kept here as typed, like the rest of the settings:
+/// in plain text, in the user's own settings file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BroadcastSettings {
+    pub server: BroadcastServer,
+    pub host: String,
+    pub port: u16,
+    /// Icecast only: the mount point, e.g. `/live`.
+    pub mount: String,
+    /// Icecast only: the source user, almost always `source`.
+    pub user: String,
+    pub password: String,
+    /// The stream's name, description and genre, as listeners see them.
+    pub name: String,
+    pub description: String,
+    pub genre: String,
+    /// MP3 bitrate, in kbit/s.
+    pub bitrate: u32,
+    /// Whether the server may list the stream in a public directory.
+    pub public: bool,
+}
+
+impl Default for BroadcastSettings {
+    fn default() -> Self {
+        Self {
+            server: BroadcastServer::Icecast,
+            host: "localhost".into(),
+            port: 8000,
+            mount: "/live".into(),
+            user: "source".into(),
+            password: String::new(),
+            name: "odj live".into(),
+            description: String::new(),
+            genre: String::new(),
+            bitrate: 192,
+            public: false,
+        }
+    }
+}
+
 /// Settings shared by odj-player, odj-sampler and odj-mixer, one file
 /// between them — each app only ever touches the field(s) it owns,
 /// always through a full read-modify-write of this whole struct (see
@@ -249,6 +300,8 @@ pub struct Settings {
     /// there in Settings to turn back up if a particular machine or
     /// card can't keep up with it. odj-mixer.
     pub mixer_buffer_frames: u32,
+    /// Where odj-mixer broadcasts its mix. odj-mixer.
+    pub mixer_broadcast: BroadcastSettings,
     /// Crates currently active, by directory name under
     /// `crate::crates::crates_root()` (see `Crate::slug`) — not a full
     /// path, so moving `$HOME` or syncing settings.json to a different
@@ -319,6 +372,7 @@ impl Default for Settings {
             mixer_active_inputs: HashSet::new(),
             mixer_output: None,
             mixer_buffer_frames: DEFAULT_MIXER_BUFFER_FRAMES,
+            mixer_broadcast: BroadcastSettings::default(),
             active_crates: Vec::new(),
             recent_tracks: Vec::new(),
         }

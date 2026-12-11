@@ -15,6 +15,7 @@ pkgbase = odj-git
 	depends = gcc-libs
 	depends = glibc
 	depends = yt-dlp
+	optdepends = ffmpeg: video in odj-player, broadcasting in odj-mixer
 	provides = odj
 	conflicts = odj
 	options = !lto

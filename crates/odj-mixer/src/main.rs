@@ -16,6 +16,7 @@ mod log;
 mod meters;
 mod midi;
 mod record_mode;
+mod broadcast;
 mod recorder;
 mod routing;
 mod ui;

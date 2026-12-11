@@ -34,6 +34,7 @@ use odj_core::audio;
 use odj_core::midi::MidiKey;
 use odj_core::tui::{AMBER, DIM, Help, PAGE_HINT, Page, centered, draw_help, key_hint, tab_span, wrap};
 
+use crate::broadcast::{self, Broadcast};
 use crate::devices::{DeviceKey, Devices, Entry, device_key_string};
 use crate::midi::{self, Learning, Target, Targets};
 use crate::record_mode::{RecordMode, Track, TrackState};
@@ -113,6 +114,7 @@ pub const HELP: &[Page] = &[
             ("[ / ]", "Move the crossfader left / right (Shift: ×4): odd-numbered decks on the left, even on the right"),
             ("\\", "Centre the crossfader"),
             ("R", "Enter multi-track recorder"),
+            ("B", "Start / stop broadcasting the mix to the Icecast or SHOUTcast server set in Settings, Broadcast"),
             ("`", "Settings: pick channels, manage MIDI mappings, pick/change the output or controller"),
         ],
     ),
@@ -212,6 +214,9 @@ enum SettingsTab {
     Outputs,
     Midi,
     Buffer,
+    /// Where `B` on the live screen broadcasts the mix (see
+    /// `broadcast.rs`).
+    Broadcast,
 }
 
 impl SettingsTab {
@@ -220,13 +225,15 @@ impl SettingsTab {
             SettingsTab::Inputs => SettingsTab::Outputs,
             SettingsTab::Outputs => SettingsTab::Midi,
             SettingsTab::Midi => SettingsTab::Buffer,
-            SettingsTab::Buffer => SettingsTab::Inputs,
+            SettingsTab::Buffer => SettingsTab::Broadcast,
+            SettingsTab::Broadcast => SettingsTab::Inputs,
         }
     }
 
     fn prev(self) -> Self {
         match self {
-            SettingsTab::Inputs => SettingsTab::Buffer,
+            SettingsTab::Inputs => SettingsTab::Broadcast,
+            SettingsTab::Broadcast => SettingsTab::Buffer,
             SettingsTab::Outputs => SettingsTab::Inputs,
             SettingsTab::Midi => SettingsTab::Outputs,
             SettingsTab::Buffer => SettingsTab::Midi,
@@ -1009,6 +1016,12 @@ pub fn run(
     // shown for.
     let mut status: Option<(String, Instant)> = None;
     let mut meters = crate::meters::Meters::default();
+    // `B` on the live screen: the broadcast, while it's on.
+    let mut broadcast: Option<Broadcast> = None;
+    let mut broadcast_error: Option<String> = None;
+    let mut broadcast_selected = 0usize;
+    // `Some(text so far)` while a Broadcast field is being typed into.
+    let mut broadcast_edit: Option<String> = None;
 
     loop {
         let in_entries = devices_in.entries();
@@ -1043,6 +1056,7 @@ pub fn run(
             &mut status,
         );
 
+        tend_broadcast(&mut broadcast, &mut broadcast_error, routing, &mut status);
         meters.update(controller.as_deref(), &routing.lock().unwrap_or_else(|e| e.into_inner()));
         // A controller's meters need a quicker refresh than the screen
         // does to move smoothly.
@@ -1055,7 +1069,9 @@ pub fn run(
                 build_channel_rows(&build_channels(&in_entries, &deck_entries), &r, targets)
             };
             let main_output = routing.lock().unwrap_or_else(|e| e.into_inner()).main_output();
-            let known_controllers = odj_core::memory::load_settings().mixer_midi_controllers;
+            let saved = odj_core::memory::load_settings();
+            let broadcast_settings = saved.mixer_broadcast;
+            let known_controllers = saved.mixer_midi_controllers;
             let controller_rows = build_controller_rows(&known_controllers);
             let (buffer_frames, buffer_rate) = {
                 let r = routing.lock().unwrap_or_else(|e| e.into_inner());
@@ -1105,6 +1121,12 @@ pub fn run(
                     buffer_selected,
                     buffer_frames,
                     buffer_rate,
+                    &BroadcastView {
+                        settings: &broadcast_settings,
+                        selected: broadcast_selected,
+                        editing: broadcast_edit.as_deref(),
+                        state: broadcast.as_ref().map(|b| (b.state(), b.sent())),
+                    },
                     status_text(&status),
                 );
             })?;
@@ -1150,6 +1172,36 @@ pub fn run(
                             }
                         }
                         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                        _ => {}
+                    }
+                    continue;
+                }
+                // Typing into a Broadcast field takes every key, Tab and
+                // Esc included, until Enter saves it or Esc drops it.
+                if settings_tab == SettingsTab::Broadcast
+                    && let Some(text) = &mut broadcast_edit
+                {
+                    match k.code {
+                        KeyCode::Esc => broadcast_edit = None,
+                        KeyCode::Enter => {
+                            let field = broadcast::Field::ALL[broadcast_selected];
+                            let mut saved = odj_core::memory::load_settings();
+                            match field.set(&mut saved.mixer_broadcast, text) {
+                                Ok(()) => {
+                                    let _ = odj_core::memory::save_settings(&saved);
+                                    broadcast_edit = None;
+                                    if broadcast.is_some() {
+                                        set_status(&mut status, "Saved: it applies the next time the broadcast starts");
+                                    }
+                                }
+                                Err(e) => set_status(&mut status, e),
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            text.pop();
+                        }
+                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                        KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => text.push(c),
                         _ => {}
                     }
                     continue;
@@ -1269,6 +1321,31 @@ pub fn run(
                             set_buffer_frames_setting(frames);
                         }
                         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                        _ => {}
+                    },
+                    SettingsTab::Broadcast => match k.code {
+                        KeyCode::Esc | KeyCode::Char('`') => settings_open = false,
+                        KeyCode::Up => broadcast_selected = broadcast_selected.saturating_sub(1),
+                        KeyCode::Down => broadcast_selected = (broadcast_selected + 1).min(broadcast::Field::ALL.len() - 1),
+                        KeyCode::Enter | KeyCode::Left | KeyCode::Right => {
+                            let field = broadcast::Field::ALL[broadcast_selected];
+                            let mut saved = odj_core::memory::load_settings();
+                            if !field.applies(&saved.mixer_broadcast) {
+                                set_status(&mut status, format!("SHOUTcast has no {}", field.label().to_lowercase()));
+                            } else if field.is_text() {
+                                if k.code == KeyCode::Enter {
+                                    broadcast_edit = Some(field.text(&saved.mixer_broadcast));
+                                }
+                            } else {
+                                field.cycle(&mut saved.mixer_broadcast, k.code != KeyCode::Left);
+                                let _ = odj_core::memory::save_settings(&saved);
+                                if broadcast.is_some() {
+                                    set_status(&mut status, "Saved: it applies the next time the broadcast starts");
+                                }
+                            }
+                        }
+                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                        KeyCode::Char('b' | 'B') => toggle_broadcast(&mut broadcast, routing, &mut status),
                         _ => {}
                     },
                 }
@@ -1431,7 +1508,18 @@ pub fn run(
 
         terminal.draw(|f| {
             let r = routing.lock().unwrap_or_else(|e| e.into_inner());
-            draw_mixer(f, &channels, selected_channel, selected_control, current_cc, &r, status_text(&status), record_mode.is_capturing());
+            let on_air = broadcast.as_ref().map(Broadcast::state);
+            draw_mixer(
+                f,
+                &channels,
+                selected_channel,
+                selected_control,
+                current_cc,
+                &r,
+                status_text(&status),
+                record_mode.is_capturing(),
+                on_air.as_ref(),
+            );
             if help.is_open() {
                 draw_help(f, &help, HELP);
             }
@@ -1457,6 +1545,7 @@ pub fn run(
                 KeyCode::Char('?' | '/') => help.toggle(),
                 KeyCode::Char('`') => settings_open = true,
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                KeyCode::Char('b' | 'B') => toggle_broadcast(&mut broadcast, routing, &mut status),
                 KeyCode::Char('r' | 'R') => {
                     record_mode_open = true;
                     for msg in record_mode.enter(routing) {
@@ -1539,6 +1628,7 @@ fn draw_mixer(
     routing: &Routing,
     status: Option<&str>,
     record_mode_capturing: bool,
+    on_air: Option<&broadcast::State>,
 ) {
     let [main_area, hint_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
 
@@ -1578,11 +1668,19 @@ fn draw_mixer(
     // screen (nothing here pauses it) — same red "still recording"
     // badge the old single-file `Recorder` showed, just driven by
     // record mode's own state now.
-    let rec_badge = record_mode_capturing
-        .then(|| Line::from(Span::styled(" ● REC ", Style::new().fg(Color::Black).bg(Color::Red).bold())));
+    let mut badges: Vec<Span> = Vec::new();
+    if let Some(state) = on_air {
+        badges.push(broadcast_badge(state));
+        badges.push(Span::raw(" "));
+    }
+    if record_mode_capturing {
+        badges.push(Span::styled(" ● REC ", Style::new().fg(Color::Black).bg(Color::Red).bold()));
+    }
+    let rec_badge = (!badges.is_empty()).then(|| Line::from(badges));
     let rec_w = rec_badge.as_ref().map_or(0, |l| l.width() as u16);
     let right = hints_line(&[
         ("R", "multi-track recorder"),
+        ("B", "broadcast"),
         ("`", "settings"),
         ("?", "help"),
         ("Ctrl+C", "quit"),
@@ -1601,6 +1699,84 @@ fn draw_mixer(
     }
     f.render_widget(Paragraph::new(right), right_area);
     draw_status_popup(f, status);
+}
+
+/// The live screen's broadcast badge: red while on air, with how long.
+fn broadcast_badge(state: &broadcast::State) -> Span<'static> {
+    match state {
+        broadcast::State::OnAir { since } => Span::styled(
+            format!(" ● ON AIR {} ", broadcast::clock(since.elapsed())),
+            Style::new().fg(Color::Black).bg(Color::Red).bold(),
+        ),
+        broadcast::State::Connecting => Span::styled(" ◌ CONNECTING ", Style::new().fg(Color::Black).bg(AMBER).bold()),
+        broadcast::State::Retrying { .. } => Span::styled(" ✕ OFF AIR, RETRYING ", Style::new().fg(Color::Red).bold()),
+    }
+}
+
+/// Starts broadcasting with the saved settings, or stops.
+fn toggle_broadcast(broadcast: &mut Option<Broadcast>, routing: &Mutex<Routing>, status: &mut Option<(String, Instant)>) {
+    let msg = match broadcast.take() {
+        Some(b) => {
+            b.stop();
+            "Broadcast stopped".to_string()
+        }
+        None => {
+            let settings = odj_core::memory::load_settings().mixer_broadcast;
+            let (rate, tap) = {
+                let r = routing.lock().unwrap_or_else(|e| e.into_inner());
+                (r.main_output_rate().unwrap_or(48_000), r.master_tap())
+            };
+            let to = broadcast_target(&settings);
+            *broadcast = Some(Broadcast::start(settings, rate, tap));
+            format!("Broadcasting to {to}…")
+        }
+    };
+    crate::log::log(&msg);
+    set_status(status, msg);
+}
+
+/// `host:port/mount`, as the status line names it.
+fn broadcast_target(s: &odj_core::memory::BroadcastSettings) -> String {
+    match s.server {
+        odj_core::memory::BroadcastServer::Icecast => format!("{}:{}{}", s.host, s.port, s.mount),
+        odj_core::memory::BroadcastServer::Shoutcast => format!("{}:{}", s.host, s.port),
+    }
+}
+
+/// Once a tick: follows the main output's sample rate if it changed
+/// (an output reopened at another rate would otherwise play at the
+/// wrong speed), and says once why a broadcast went off air.
+fn tend_broadcast(
+    broadcast: &mut Option<Broadcast>,
+    last_error: &mut Option<String>,
+    routing: &Mutex<Routing>,
+    status: &mut Option<(String, Instant)>,
+) {
+    let Some(b) = broadcast else { return };
+    let (rate, tap) = {
+        let r = routing.lock().unwrap_or_else(|e| e.into_inner());
+        (r.main_output_rate(), r.master_tap())
+    };
+    if let Some(rate) = rate
+        && rate != b.rate()
+    {
+        let settings = odj_core::memory::load_settings().mixer_broadcast;
+        if let Some(old) = broadcast.take() {
+            old.stop();
+        }
+        *broadcast = Some(Broadcast::start(settings, rate, tap));
+        return;
+    }
+    match b.state() {
+        broadcast::State::Retrying { error, .. } => {
+            if last_error.as_ref() != Some(&error) {
+                set_status(status, format!("Broadcast off air: {error}. Trying again every {} s", broadcast::RETRY_AFTER.as_secs()));
+                *last_error = Some(error);
+            }
+        }
+        broadcast::State::OnAir { .. } => *last_error = None,
+        broadcast::State::Connecting => {}
+    }
 }
 
 /// Where each of `channels` (in [`arrange`]'s order) is drawn in
@@ -2161,6 +2337,7 @@ fn draw_settings(
     buffer_selected: usize,
     buffer_frames: u32,
     buffer_rate: u32,
+    broadcast_view: &BroadcastView,
     status: Option<&str>,
 ) {
     let area = centered(f.area(), 70, 70);
@@ -2178,6 +2355,8 @@ fn draw_settings(
         (SettingsTab::Outputs, None) => " Enter use ",
         (SettingsTab::Midi, None) => " Enter use  C configure  X forget mappings ",
         (SettingsTab::Buffer, None) => " Enter apply ",
+        (SettingsTab::Broadcast, None) if broadcast_view.editing.is_some() => " Enter save  Esc cancel ",
+        (SettingsTab::Broadcast, None) => " Enter edit  ←/→ change  B start/stop ",
     };
     let esc_action = if drilled.is_some() { "Back" } else { "Close" };
     let title = match &drilled {
@@ -2224,6 +2403,8 @@ fn draw_settings(
         tab_span("MIDI", tab == SettingsTab::Midi),
         Span::raw(" "),
         tab_span("Buffer", tab == SettingsTab::Buffer),
+        Span::raw(" "),
+        tab_span("Broadcast", tab == SettingsTab::Broadcast),
     ]);
     f.render_widget(Paragraph::new(tabs), tabs_area);
 
@@ -2232,6 +2413,7 @@ fn draw_settings(
         SettingsTab::Outputs => draw_settings_outputs(f, body, out_entries, output_selected, main_output),
         SettingsTab::Midi => draw_settings_midi(f, body, controller_rows, midi_selected, controller),
         SettingsTab::Buffer => draw_settings_buffer(f, body, buffer_selected, buffer_frames, buffer_rate),
+        SettingsTab::Broadcast => draw_settings_broadcast(f, body, broadcast_view),
     }
     draw_status_popup(f, status);
 }
@@ -2382,6 +2564,59 @@ fn draw_settings_buffer(f: &mut Frame, inner: Rect, selected: usize, current: u3
     let list = List::new(items).highlight_style(Style::new().fg(Color::Black).bg(AMBER)).highlight_symbol("› ");
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_stateful_widget(list, inner, &mut state);
+}
+
+/// What Settings' Broadcast tab shows.
+struct BroadcastView<'a> {
+    settings: &'a odj_core::memory::BroadcastSettings,
+    selected: usize,
+    /// The text typed so far, while editing the selected field.
+    editing: Option<&'a str>,
+    /// The broadcast's state and bytes sent, while it's on.
+    state: Option<(broadcast::State, u64)>,
+}
+
+/// Every field of the broadcast's settings, one per row, then how it's
+/// doing: off, connecting, on air (for how long, how much sent), or
+/// off air and why.
+fn draw_settings_broadcast(f: &mut Frame, inner: Rect, view: &BroadcastView) {
+    let [list_area, _, state_area] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(2)]).areas(inner);
+    let label_w = broadcast::Field::ALL.iter().map(|fl| fl.label().chars().count()).max().unwrap_or(0);
+    let items: Vec<ListItem> = broadcast::Field::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &field)| {
+            let label = Span::styled(format!("{:<label_w$}  ", field.label()), Style::new().fg(DIM));
+            let value = match view.editing {
+                Some(text) if i == view.selected => {
+                    let shown = if field == broadcast::Field::Password { "•".repeat(text.chars().count()) } else { text.to_string() };
+                    vec![Span::raw(shown), Span::styled("▏", Style::new().fg(AMBER))]
+                }
+                _ if !field.applies(view.settings) => vec![Span::styled("— (Icecast only)", Style::new().fg(DIM))],
+                _ => vec![Span::raw(field.shown(view.settings))],
+            };
+            ListItem::new(Line::from([vec![label], value].concat()))
+        })
+        .collect();
+    let highlight = if view.editing.is_some() { Style::new().fg(AMBER).bold() } else { Style::new().fg(Color::Black).bg(AMBER) };
+    let list = List::new(items).highlight_style(highlight).highlight_symbol("› ");
+    let mut state = ListState::default().with_selected(Some(view.selected));
+    f.render_stateful_widget(list, list_area, &mut state);
+
+    let (text, color) = match &view.state {
+        None => ("Off: B starts broadcasting the mix, here or on the mixer".to_string(), DIM),
+        Some((broadcast::State::Connecting, _)) => (format!("Connecting to {}…", broadcast_target(view.settings)), AMBER),
+        Some((broadcast::State::OnAir { since }, sent)) => (
+            format!("● On air for {} · {:.1} MB sent", broadcast::clock(since.elapsed()), *sent as f64 / 1_000_000.0),
+            Color::Red,
+        ),
+        Some((broadcast::State::Retrying { error, at }, _)) => {
+            let left = broadcast::RETRY_AFTER.saturating_sub(at.elapsed()).as_secs() + 1;
+            (format!("Off air: {error}. Trying again in {left} s"), Color::Red)
+        }
+    };
+    let lines = wrap(&text, state_area.width.max(1) as usize);
+    f.render_widget(Paragraph::new(lines.join("\n")).style(Style::new().fg(color)), state_area);
 }
 
 /// `centered(f.area(), 80, 20)`'s own width, but tall enough to fit
@@ -2970,6 +3205,37 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn the_broadcast_tab_lists_its_fields_hides_the_password_and_says_how_its_doing() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let settings = odj_core::memory::BroadcastSettings { password: "hackme".into(), ..Default::default() };
+        let render = |state: Option<(broadcast::State, u64)>| {
+            let mut t = Terminal::new(TestBackend::new(70, 16)).unwrap();
+            t.draw(|f| {
+                let view = BroadcastView { settings: &settings, selected: 0, editing: None, state };
+                draw_settings_broadcast(f, f.area(), &view);
+            })
+            .unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let off = render(None);
+        println!("{off}");
+        assert!(off.contains("Server           Icecast"), "{off}");
+        assert!(off.contains("Mount point      /live"), "{off}");
+        assert!(off.contains("Password         ••••••"), "{off}");
+        assert!(!off.contains("hackme"), "{off}");
+        assert!(off.contains("Off: B starts broadcasting"), "{off}");
+        let on = render(Some((broadcast::State::OnAir { since: Instant::now() - Duration::from_secs(75) }, 2_500_000)));
+        assert!(on.contains("● On air for 1:15 · 2.5 MB sent"), "{on}");
+        let failing = render(Some((broadcast::State::Retrying { error: "the server refused the password".into(), at: Instant::now() }, 0)));
+        assert!(failing.contains("Off air: the server refused the password."), "{failing}");
+    }
+
     fn dump_screenshot(name: &str, cols: u16, rows: u16, draw: impl FnOnce(&mut Frame)) {
         use odj_core::tui::to_ansi;
         use ratatui::Terminal;
@@ -3003,7 +3269,7 @@ mod tests {
         let channels =
             [deck_channel("odj-deck-1", "Deck 1"), deck_channel("odj-sampler", "Sampler"), input_channel("mic", "Vocal Mic"), unavailable];
         dump_screenshot("mixer", 120, 40, |f| {
-            draw_mixer(f, &channels, 0, 3, Some(cc(42)), &routing, Some("Could not connect Audio Interface: device busy"), true);
+            draw_mixer(f, &channels, 0, 3, Some(cc(42)), &routing, Some("Could not connect Audio Interface: device busy"), true, None);
         });
     }
 

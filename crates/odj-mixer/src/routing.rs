@@ -177,7 +177,17 @@ pub(crate) struct MixedSource {
     crossfader: f32,
     /// The whole mix's level, as [`MixedInput::level`] is an input's.
     level: f32,
+    /// Where the finished mix is copied for a broadcast, on the main
+    /// output only — see [`MasterTap`].
+    master_tap: Option<MasterTap>,
 }
+
+/// A copy of the main output's finished mix, every block of it, for
+/// `broadcast.rs` to encode and send. Shared, so the broadcast can be
+/// started and stopped (and outlive an output being reopened) without
+/// reaching into the audio callback: the callback only ever `try_lock`s
+/// it, and on contention or overrun simply drops that block.
+pub type MasterTap = Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>;
 
 /// A record-mode track armed to Play: its whole recording, decoded
 /// once up front (same "whole file into memory" approach
@@ -248,6 +258,7 @@ impl MixedSource {
             rate,
             crossfader: 0.5,
             level: 0.0,
+            master_tap: None,
         }
     }
 
@@ -487,6 +498,12 @@ impl Source for MixedSource {
         }
         let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         self.level = decay_level(self.level, peak, frames, rate);
+        if let Some(tap) = &self.master_tap
+            && let Ok(mut tap) = tap.try_lock()
+            && let Some(prod) = tap.as_mut()
+        {
+            prod.push_slice(out);
+        }
     }
 }
 
@@ -541,6 +558,8 @@ pub struct Routing {
     /// The crossfader, kept here too so an output opened later starts
     /// with it where it is.
     crossfader: f32,
+    /// Handed to the main output whenever it's opened — see [`MasterTap`].
+    master_tap: MasterTap,
 }
 
 impl Default for Routing {
@@ -559,7 +578,14 @@ impl Routing {
             buffer_frames,
             midi_touch: None,
             crossfader: 0.5,
+            master_tap: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Where the main output copies its mix, for a broadcast: put a
+    /// producer in it to start receiving, take it out to stop.
+    pub fn master_tap(&self) -> MasterTap {
+        self.master_tap.clone()
     }
 
     /// The crossfader, `0.0` (all the way left, odd-numbered decks only)
@@ -759,6 +785,9 @@ impl Routing {
             let rate = out.sample_rate();
             let mut source = MixedSource::new(rate);
             source.set_crossfader(self.crossfader);
+            if self.main_output.as_ref() == Some(output) {
+                source.master_tap = Some(self.master_tap.clone());
+            }
             let mixed = Arc::new(Mutex::new(source));
             let stream = out.start(mixed.clone(), self.buffer_frames)?;
             if let Err(e) = audio::verify_route(&host, &out) {
@@ -1221,6 +1250,27 @@ mod tests {
         assert!((tapped[0] - 0.5).abs() < 1e-4, "{tapped:?}");
         assert!((tapped[1] - 0.5).abs() < 1e-4, "{tapped:?}");
         assert_eq!(tapped, out, "matches what actually went into the mix");
+    }
+
+    #[test]
+    fn mixed_source_copies_the_finished_mix_to_the_master_tap() {
+        use ringbuf::traits::Split;
+        let mut mixed = MixedSource::new(RATE);
+        let (prod, mut cons) = ringbuf::HeapRb::<f32>::new(8).split();
+        let tap: MasterTap = Arc::new(Mutex::new(Some(prod)));
+        mixed.master_tap = Some(tap.clone());
+        let (mut a, a_cons) = input(8);
+        mixed.insert(key("A"), a_cons, RATE);
+        a.push_slice(&[0.25, 0.5]);
+        let mut out = [0.0f32; 2];
+        mixed.render(&mut out, 0.0);
+        let mut copied = [0.0f32; 2];
+        assert_eq!(cons.pop_slice(&mut copied), 2);
+        assert_eq!(copied, out, "exactly what went out");
+        // Taken away, nothing more is copied.
+        tap.lock().unwrap().take();
+        mixed.render(&mut out, 0.0);
+        assert_eq!(cons.occupied_len(), 0);
     }
 
     #[test]

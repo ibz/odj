@@ -9,6 +9,7 @@ url="https://github.com/ibz/odj"
 license=('MIT')
 depends=('rubberband' 'alsa-lib' 'libpipewire' 'gcc-libs' 'glibc' 'yt-dlp' 'tmux')
 makedepends=('cargo' 'clang' 'git')
+optdepends=('ffmpeg: video in odj-player, broadcasting in odj-mixer')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
 options=('!lto')

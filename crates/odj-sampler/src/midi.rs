@@ -63,20 +63,22 @@ pub fn pad_midi(sampler: Arc<Mutex<Sampler>>, config: PadConfig) -> PadMidi {
 /// dim while it holds a sample, dark while it's empty.
 pub struct PadLights {
     device: String,
+    connection: u64,
     lights: Option<(Lights, Vec<(usize, Light)>)>,
 }
 
 impl PadLights {
-    /// Follows the pads' device, `device`: reopened when it changes.
-    pub fn follow(current: &mut Option<PadLights>, device: Option<&str>) {
-        if current.as_ref().map(|l| l.device.as_str()) == device {
+    /// Follows the pads' device, `connection` (see `PadMidi::connection`):
+    /// reopened when it changes, or the same one is plugged back in.
+    pub fn follow(current: &mut Option<PadLights>, (device, connection): (Option<&str>, u64)) {
+        if current.as_ref().map(|l| (l.device.as_str(), l.connection)) == device.map(|d| (d, connection)) {
             return;
         }
         *current = None; // dark first, should it be the same controller replugged
         *current = device.map(|device| {
             let map = midi_profiles::sampler_lights(device);
             let lights = (!map.is_empty()).then(|| Lights::open(device)).flatten().map(|l| (l, map));
-            PadLights { device: device.to_string(), lights }
+            PadLights { device: device.to_string(), connection, lights }
         });
     }
 

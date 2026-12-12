@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -185,6 +185,10 @@ fn listen_notes(port_id: &str) -> Option<(midir::MidiInputConnection<()>, mpsc::
 /// connection so the rest land there rather than on the next pad's.
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// How often [`PadMidi::watch`] looks at what's plugged in: a controller
+/// unplugged or plugged back in is noticed within this.
+const RESCAN: Duration = Duration::from_secs(1);
+
 /// Walks the user through pressing each of the 16 pads in order, recording
 /// whichever note each press sends — so a newly-picked device works
 /// regardless of how it numbers its pads. `Esc` stops early rather than
@@ -323,6 +327,17 @@ pub struct PadMidi {
     conn: Option<midir::MidiInputConnection<()>>,
     /// The device in use right now, by stable name.
     pub device: Option<String>,
+    /// The port `conn` listens on: a replugged device's port is a new
+    /// one, even when it comes back under the same name.
+    port: Option<String>,
+    /// Counts connections made, so whatever else follows the device (a
+    /// deck's controls, its lights) knows to reopen after a replug too —
+    /// see [`Self::connection`].
+    connections: u64,
+    /// Whether [`Self::watch`] picks a device up on its own. Off once
+    /// the one in use is forgotten, so it isn't taken straight back.
+    auto: bool,
+    checked_at: Option<Instant>,
     learn: Option<LearnRequest>,
     pub selected: usize,
     /// `Some(device name)` while drilled into that device's per-pad
@@ -341,6 +356,10 @@ impl PadMidi {
             config,
             conn: None,
             device: None,
+            port: None,
+            connections: 0,
+            auto: true,
+            checked_at: None,
             learn: None,
             selected: 0,
             pad_config: None,
@@ -394,8 +413,7 @@ impl PadMidi {
             && let Some(notes) = self.notes_or_built_in(&name)
             && let Some(conn) = connect(&port_id, self.handler.clone(), notes)
         {
-            self.conn = Some(conn);
-            self.device = Some(name);
+            self.attach(conn, port_id, name);
             return;
         }
         if let Some(built_in) = &self.built_in {
@@ -407,8 +425,7 @@ impl PadMidi {
                 && let Some(notes) = self.notes_or_built_in(&name)
                 && let Some(conn) = connect(&id, self.handler.clone(), notes)
             {
-                self.conn = Some(conn);
-                self.device = Some(name.clone());
+                self.attach(conn, id, name.clone());
                 if self.config.last.is_none() {
                     self.config.last = Some(name);
                     let _ = (self.save)(&self.config);
@@ -429,11 +446,54 @@ impl PadMidi {
             .collect();
         let [(id, name, notes)] = known_present.as_slice() else { return };
         if let Some(conn) = connect(id, self.handler.clone(), *notes) {
-            self.conn = Some(conn);
-            self.device = Some(name.clone());
+            self.attach(conn, id.clone(), name.clone());
             self.config.last = Some(name.clone());
             let _ = (self.save)(&self.config);
         }
+    }
+
+    /// Notices the device in use being unplugged, and one coming (back)
+    /// — the remembered one, or one [`Self::restore`] would take with
+    /// `or_only_known` — reconnecting it. Call once a frame: it only
+    /// looks every [`RESCAN`].
+    pub fn watch(&mut self, or_only_known: bool) {
+        if self.checked_at.is_some_and(|at| at.elapsed() < RESCAN) {
+            return;
+        }
+        self.checked_at = Some(Instant::now());
+        if let Some(name) = self.device.clone() {
+            if crate::midi::port_id_for(&name).is_some_and(|id| self.port.as_ref() == Some(&id)) {
+                return;
+            }
+            self.detach();
+            self.status = Some(format!("MIDI device {name} unplugged"));
+        }
+        if !self.auto || self.learn.is_some() {
+            return;
+        }
+        self.restore(or_only_known);
+        if let Some(name) = &self.device {
+            self.status = Some(format!("MIDI: {name}"));
+        }
+    }
+
+    /// Changes whenever a connection is made — to another device, or the
+    /// same one again after a replug — for following it.
+    pub fn connection(&self) -> (Option<&str>, u64) {
+        (self.device.as_deref(), self.connections)
+    }
+
+    fn attach(&mut self, conn: midir::MidiInputConnection<()>, port_id: String, name: String) {
+        self.conn = Some(conn);
+        self.port = Some(port_id);
+        self.device = Some(name);
+        self.connections += 1;
+    }
+
+    fn detach(&mut self) {
+        self.conn = None;
+        self.port = None;
+        self.device = None;
     }
 
     pub fn rows(&self) -> Vec<DeviceRow> {
@@ -552,12 +612,11 @@ impl PadMidi {
     /// restore next time. Drops the previous connection first — a
     /// connection is tied to one specific port and can't be redirected.
     fn connect_device(&mut self, port_id: &str, name: &str, notes: PadNotes) {
-        self.conn = None;
-        self.device = None;
+        self.detach();
         match connect(port_id, self.handler.clone(), notes) {
             Some(conn) => {
-                self.conn = Some(conn);
-                self.device = Some(name.to_string());
+                self.attach(conn, port_id.to_string(), name.to_string());
+                self.auto = true;
                 self.config.last = Some(name.to_string());
                 let _ = (self.save)(&self.config);
                 self.status = Some(format!("MIDI: {name}"));
@@ -575,8 +634,8 @@ impl PadMidi {
             return;
         }
         if self.device.as_deref() == Some(name) {
-            self.conn = None;
-            self.device = None;
+            self.detach();
+            self.auto = false;
         }
         if self.config.last.as_deref() == Some(name) {
             self.config.last = None;
@@ -611,10 +670,7 @@ impl PadMidi {
         }
         match (crate::midi::port_id_for(name), self.config.pad_notes_for(name)) {
             (Some(port_id), Some(notes)) => self.connect_device(&port_id, name, notes),
-            _ => {
-                self.conn = None;
-                self.device = None;
-            }
+            _ => self.detach(),
         }
     }
 
@@ -877,5 +933,44 @@ mod tests {
         m.key(KeyCode::Char('x'));
         assert!(m.config.controllers.is_empty(), "the learned pad notes are gone");
         assert!(m.take_status().is_some_and(|s| s.contains("Forgot MIDI mappings for zzz-not-a-real-pad")));
+    }
+
+    #[test]
+    #[ignore = "needs a real ALSA sequencer; unplugs and replugs a virtual port"]
+    fn an_unplugged_controller_is_reconnected_once_its_plugged_back_in() {
+        use midir::os::unix::VirtualOutput;
+        const NAME: &str = "odj-core-test-replug";
+        let plug = || midir::MidiOutput::new(NAME).unwrap().create_virtual(NAME).unwrap();
+        let stable = || {
+            let (id, label) = crate::midi::list_ports().into_iter().find(|(_, n)| n.contains(NAME)).expect("virtual port visible");
+            crate::midi::stable_name(&id, &label)
+        };
+        let pressed = Arc::new(Mutex::new(Vec::new()));
+        let seen = pressed.clone();
+        let handler: PadHandler = Arc::new(move |pad, down| seen.lock().unwrap().push((pad, down)));
+
+        let mut out = plug();
+        let name = stable();
+        let mut config = PadConfig { last: Some(name.clone()), ..PadConfig::default() };
+        config.set_pad_notes_for(name.clone(), default_pad_notes());
+        let mut m = PadMidi::new(config, handler, Box::new(|_| Ok(())));
+        m.restore(false);
+        let (_, first) = m.connection();
+        assert_eq!(m.device.as_deref(), Some(name.as_str()));
+
+        drop(out);
+        m.checked_at = None;
+        m.watch(false);
+        assert_eq!(m.device, None, "unplugging is noticed");
+        assert!(m.take_status().is_some_and(|s| s.contains("unplugged")));
+
+        out = plug();
+        m.checked_at = None;
+        m.watch(false);
+        assert_eq!(m.device.as_deref(), Some(name.as_str()), "plugging back in reconnects");
+        assert!(m.connection().1 > first, "followers see a new connection");
+        out.send(&[0x90, 37, 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*pressed.lock().unwrap(), vec![(1, true)], "the new connection plays the pads");
     }
 }

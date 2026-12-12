@@ -1183,7 +1183,8 @@ impl App {
             self.memory.process = process_memory();
             self.memory_at = Some(now);
         }
-        crate::midi::PadLights::follow(&mut self.pad_lights, self.midi.device.as_deref());
+        self.midi.watch(true);
+        crate::midi::PadLights::follow(&mut self.pad_lights, self.midi.connection());
         if let Some(lights) = &mut self.pad_lights {
             let snap = self.sampler.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
             lights.show(&snap);

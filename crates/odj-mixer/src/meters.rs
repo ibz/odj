@@ -21,9 +21,11 @@ pub struct Meters {
     scanned_at: Option<Instant>,
 }
 
-/// The controller showing levels: its name, its lights, and its meters.
+/// The controller showing levels: its name and port (a replugged one
+/// comes back on a new port), its lights, and its meters.
 struct Open {
     name: String,
+    port: Option<String>,
     lights: Lights,
     meters: Vec<(Meter, u8, u8)>,
 }
@@ -40,13 +42,16 @@ impl Meters {
     pub fn update(&mut self, controller: Option<&str>, routing: &Routing) {
         if self.scanned_at.is_none_or(|at| at.elapsed() >= RESCAN) {
             self.scanned_at = Some(Instant::now());
-            let wanted = pick(controller);
-            if wanted.as_deref() != self.open.as_ref().map(|o| o.name.as_str()) {
+            let wanted = pick(controller).map(|name| {
+                let port = odj_core::midi::port_id_for(&name);
+                (name, port)
+            });
+            if wanted.as_ref().map(|(n, p)| (n.as_str(), p)) != self.open.as_ref().map(|o| (o.name.as_str(), &o.port)) {
                 self.open = None; // dark first, should it be the same controller replugged
-                self.open = wanted.and_then(|name| {
+                self.open = wanted.and_then(|(name, port)| {
                     let lights = Lights::open(&name)?;
                     let meters = midi_profiles::meters(&name);
-                    Some(Open { name, lights, meters })
+                    Some(Open { name, port, lights, meters })
                 });
             }
         }

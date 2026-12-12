@@ -68,6 +68,10 @@ const VOLUME_ROW: usize = 5;
 /// a few seconds rather than staying silently unconnected for the rest
 /// of the session.
 const AUTO_CONNECT_RETRY: Duration = Duration::from_secs(3);
+
+/// How often to check the MIDI controller is still plugged in: one
+/// unplugged and plugged back in is reconnected within this.
+const MIDI_RESCAN: Duration = Duration::from_secs(1);
 /// How long a status message stays on screen before [`status_text`]
 /// starts hiding it — plain elapsed time, not "until the next key",
 /// since that cleared a just-shown error the instant the very key that
@@ -1016,6 +1020,10 @@ pub fn run(
     // shown for.
     let mut status: Option<(String, Instant)> = None;
     let mut meters = crate::meters::Meters::default();
+    // The port `midi_conn` listens on: a replugged controller comes back
+    // on a new one, and needs connecting again.
+    let mut midi_port = midi_conn.as_ref().and(controller.as_deref()).and_then(odj_core::midi::port_id_for);
+    let mut midi_checked = Instant::now();
     // `B` on the live screen: the broadcast, while it's on.
     let mut broadcast: Option<Broadcast> = None;
     let mut broadcast_error: Option<String> = None;
@@ -1056,6 +1064,27 @@ pub fn run(
             &mut status,
         );
 
+        if let Some(name) = controller.as_deref()
+            && midi_checked.elapsed() >= MIDI_RESCAN
+        {
+            midi_checked = Instant::now();
+            let port = odj_core::midi::port_id_for(name);
+            if port != midi_port {
+                midi_conn = None;
+                midi_conn = port.as_deref().and_then(|id| {
+                    let routing = routing.clone();
+                    midi::connect(id, targets.clone(), learning.clone(), move |target, t| crate::dispatch(target, t, &routing))
+                });
+                let msg = match (&port, &midi_conn) {
+                    (None, _) => format!("MIDI controller {name} unplugged"),
+                    (Some(_), Some(_)) => format!("MIDI: {name}"),
+                    (Some(_), None) => format!("Could not connect MIDI controller {name}"),
+                };
+                crate::log::log(&msg);
+                set_status(&mut status, msg);
+                midi_port = port;
+            }
+        }
         tend_broadcast(&mut broadcast, &mut broadcast_error, routing, &mut status);
         meters.update(controller.as_deref(), &routing.lock().unwrap_or_else(|e| e.into_inner()));
         // A controller's meters need a quicker refresh than the screen
@@ -1286,6 +1315,7 @@ pub fn run(
                                 midi_conn = midi::connect(&id, targets.clone(), learning.clone(), move |target, t| {
                                     crate::dispatch(target, t, &dispatch_routing);
                                 });
+                                midi_port = Some(id);
                                 controller = Some(name);
                             }
                         }

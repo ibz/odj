@@ -579,10 +579,11 @@ pub struct App {
     /// The deck section of the controller the pads use, if it has a
     /// built-in one — see `transport.rs`.
     transport: Option<crate::transport::Transport>,
-    /// The device [`Self::transport`] was last opened for (or tried, and
-    /// had no deck section, or wasn't plugged in) — so it's only tried
-    /// again once the pads move to another device.
-    transport_tried: Option<String>,
+    /// The pads' connection (see `PadMidi::connection`) [`Self::transport`]
+    /// was last opened for (or tried, and had no deck section, or wasn't
+    /// plugged in) — so it's only tried again once the pads move to
+    /// another device, or the same one is plugged back in.
+    transport_tried: (Option<String>, u64),
     pub crate_browser: CrateBrowser,
     pub recent_browser: RecentBrowser,
     pub known_tracks_browser: KnownTracksBrowser,
@@ -643,7 +644,7 @@ impl App {
             midi_status,
             deck_number: None,
             transport: None,
-            transport_tried: None,
+            transport_tried: (None, 0),
             deck,
             browser,
             memory,
@@ -1410,8 +1411,10 @@ impl App {
     /// tempo fader, …), if it has a built-in one for this deck, and
     /// handles whatever its buttons had to say.
     fn update_transport(&mut self) {
-        if self.transport_tried != self.midi.device {
-            self.transport_tried = self.midi.device.clone();
+        let (device, connection) = self.midi.connection();
+        if (device, connection) != (self.transport_tried.0.as_deref(), self.transport_tried.1) {
+            self.transport_tried = (device.map(str::to_string), connection);
+            self.transport = None; // dark first, should it be the same controller replugged
             self.transport = match (&self.midi.device, self.deck_number) {
                 (Some(device), Some(n)) => crate::transport::open(device, n, self.deck.clone()),
                 _ => None,
@@ -1522,6 +1525,9 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        if self.deck_number.is_some() {
+            self.midi.watch(false);
+        }
         self.take_midi_status();
         self.update_transport();
         self.finish_loading();

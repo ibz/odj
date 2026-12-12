@@ -16,6 +16,8 @@ now mixed and MIDI-mappable in software, no cables to run.
   and mixes them in, plus any sound-card input — a turntable, synth, drum
   machine or mic — with MIDI-mappable Volume, Trim, 3-band EQ and
   Filter, and a crossfader.
+- **odj-librarian**, which keeps a synth's presets on disk: for now, an
+  Arturia MicroFreak's, downloaded and uploaded over USB.
 
 ### Features
 
@@ -584,6 +586,61 @@ appended, with when it happened, to `~/.local/share/odj/mixer.log` — the
 popup itself clears on the next keypress, so this is the place to look
 for one that's already gone.
 
+## odj-librarian
+
+```
+cargo run --release -p odj-librarian
+```
+
+Keeps an Arturia MicroFreak's presets on disk, in
+`~/.local/share/odj/presets/microfreak/` (next to the crates, in
+`~/.local/share/odj/crates/`). On the left, the presets there;
+on the right, the MicroFreak's 512 — or, until one's plugged in over USB, a
+note saying so. It's picked up within a second of being plugged in, its
+presets listed (a few seconds for all 512), and unplugging it is noticed just
+as quickly.
+
+On the MicroFreak side, `Enter` (or `d`) downloads the selected preset to
+disk and `D` every one that isn't empty (an Init preset), after asking; `Esc`
+stops a download after the preset it's on. Each takes about a second, so all
+512 take several minutes. A preset is saved as `<name>.mfp`: MIDI Control
+Center's preset format, as plain text rather than zipped (its `.mfpz`
+exports), so the folder diffs well under git. `.mfpz` files put there are
+read too. A preset already on disk, exactly as it is, isn't saved again; a
+different preset with the same name gets `<name> (2).mfp`.
+
+When presets on the MicroFreak have names that files on disk have too, `D`
+asks whether to replace those files: `y` replaces them, so the folder ends up
+matching the MicroFreak — a changed preset changes `<name>.mfp` in place (a
+change, not a delete and an add, to git) and any copies of it (`<name>
+(2).mfp`, …) go; `n` skips those presets, downloading only the ones whose
+names aren't on disk yet; `Esc` downloads nothing. Each file is replaced only once its preset has arrived, so
+stopping or unplugging midway loses nothing, and files of presets that aren't
+on the MicroFreak are left alone. Two presets with the same name on the
+MicroFreak are both kept, the second as a copy. Downloading one preset asks
+the same, if there's a file on disk holding a preset of its name.
+
+Uploading goes the other way: select the slot on the MicroFreak side, then
+the file on the disk side, and `Enter` (or `u`) writes it there. While you're
+on the disk side, `▶` marks that slot and the footer names it (`Enter upload
+to 042`). An empty
+(Init) slot is written straight away; one with a preset in it asks first
+(`y`, any other key doesn't), and that preset is saved to disk before it's
+replaced, like a download (so nothing on the MicroFreak is ever lost). The
+slot is read back afterwards, and the footer says if that doesn't match what
+was written. A name with characters the MicroFreak can't show gets `.` in
+their place.
+
+The footer under the two panes shows the keys for the side in use, as in the
+other apps: what `Enter` does there highlighted on the left, `Ctrl+C` on the
+right. `Tab` (or `←`/`→`) switches sides, `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`
+move, `R` (refresh) reads the folder and the MicroFreak's list again, and `Ctrl+C`
+quits.
+
+It needs firmware 5. The protocol isn't documented by Arturia; odj-librarian
+follows [Elektroid](https://github.com/dagargo/elektroid)'s
+reverse-engineered one.
+
 ## odj
 
 `odj` (see [`odj.sh`](odj.sh), what it actually runs — installed as
@@ -785,7 +842,7 @@ sudo apt install ./packaging/debian/dist/debian-trixie/odj_*.deb
 
 This builds the package in a Docker container of the release you name (Debian
 trixie by default), so it matches that release's libraries. It installs all
-four binaries, `odj` (see [above](#odj)) and the launcher entry, and
+five binaries, `odj` (see [above](#odj)) and the launcher entry, and
 pulls in rubberband, ALSA, PipeWire, `yt-dlp` and `tmux`. `sudo apt remove odj`
 removes it.
 

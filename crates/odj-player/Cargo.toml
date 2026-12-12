@@ -43,6 +43,7 @@ assets = [
     ["target/release/odj-sampler", "usr/bin/", "755"],
     ["target/release/odj-crates", "usr/bin/", "755"],
     ["target/release/odj-mixer", "usr/bin/", "755"],
+    ["target/release/odj-librarian", "usr/bin/", "755"],
     ["../../odj.sh", "usr/bin/odj.sh", "755"],
     { dest = "usr/bin/odj", link_name = "odj.sh" },
     ["../../packaging/odj-player.desktop", "usr/share/applications/", "644"],

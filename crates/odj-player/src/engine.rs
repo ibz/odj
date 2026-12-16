@@ -499,6 +499,18 @@ impl Deck {
         self.reverse
     }
 
+    pub fn has_track(&self) -> bool {
+        self.track.is_some()
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.looping
+    }
+
+    pub fn memory_count(&self) -> usize {
+        self.memories.len()
+    }
+
     pub fn position(&self) -> f64 {
         self.pos
     }
@@ -899,6 +911,18 @@ impl Deck {
         let entry = match (self.looping, self.loop_in, self.loop_out) {
             (true, Some(pos), Some(out)) => Cue { pos, loop_out: Some(out) },
             _ => Cue { pos: self.cue, loop_out: None },
+        };
+        self.push_memory(entry)
+    }
+
+    /// What an empty memory pad stores, as a hot cue pad does: the loop
+    /// playing, or else where the playhead is. Its number, or `None`
+    /// when there's one there already or no room.
+    pub fn store_memory_here(&mut self) -> Option<usize> {
+        self.track.as_ref()?;
+        let entry = match (self.looping, self.loop_in, self.loop_out) {
+            (true, Some(pos), Some(out)) => Cue { pos, loop_out: Some(out) },
+            _ => Cue { pos: self.pos, loop_out: None },
         };
         self.push_memory(entry)
     }
@@ -3062,6 +3086,24 @@ mod tests {
 
         // Promoting again finds nothing — it was cleared on promotion.
         assert!(d.promote_auto_loop().is_none());
+    }
+
+    #[test]
+    fn an_empty_pad_stores_the_loop_playing_or_else_the_playhead() {
+        let mut d = deck();
+        d.play_pause();
+        run(&mut d, SR as usize);
+        d.loop_in(); // 1 s
+        run(&mut d, 24_000);
+        d.loop_out(); // 1.5 s: looping
+        assert_eq!(d.store_memory_here(), Some(1));
+        assert_eq!((d.memories[0].pos, d.memories[0].loop_out), (SR as f64, Some(1.5 * SR as f64)), "the loop");
+        assert_eq!(d.store_memory_here(), None, "already in memory");
+        d.reloop_exit();
+        run(&mut d, SR as usize);
+        let here = d.position();
+        assert_eq!(d.store_memory_here(), Some(2));
+        assert_eq!((d.memories[1].pos, d.memories[1].loop_out), (here, None), "not looping: where the playhead is");
     }
 
     #[test]

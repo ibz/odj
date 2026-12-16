@@ -95,7 +95,10 @@ once, at startup, not re-checked if odj-mixer starts or quits mid-session.
 
 A MIDI pad controller can call memory points too: each pad calls the
 memory with its own number (pad 1 → memory 1, in track order), straight
-there from wherever the playhead is, the same jump `J`/`K` make. It's set
+there from wherever the playhead is, the same jump `J`/`K` make. A pad
+with no memory behind it stores one, as a hot cue pad does: the loop
+playing, or else where the playhead is. It becomes the next memory in
+track order, so not necessarily that pad's. It's set
 up exactly like odj-sampler's (below): `` ` `` opens Settings, `Tab` flips
 from **General** to **MIDI**, `Enter` picks a device, `C` configures it pad
 by pad. Each deck remembers its own device and its own learned pads, so two

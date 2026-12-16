@@ -1,6 +1,8 @@
 //! Optional MIDI pads: each pad calls the memory point with its own number
 //! (pad 1 → memory 1, in track order), straight there from wherever the
-//! playhead is — the same jump `J`/`K` make, minus the stepping. Devices,
+//! playhead is — the same jump `J`/`K` make, minus the stepping. A pad
+//! with no memory behind it stores one, as a hot cue pad does: the loop
+//! playing, or the playhead. Devices,
 //! learning and Settings' MIDI tab are shared with odj-sampler in
 //! `odj_core::pad_midi`; this is just odj-player's own part: where its
 //! config lives in the shared settings file and what a pad press does.
@@ -17,7 +19,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use odj_core::memory::{load_settings, save_settings};
+use odj_core::memory::{MAX_MEMORIES, load_settings, save_settings};
 use odj_core::midi_profiles;
 use odj_core::pad_midi::{PadConfig, PadHandler, PadMidi};
 
@@ -47,20 +49,44 @@ pub fn save(deck: u8, config: &PadConfig) -> std::io::Result<()> {
     save_settings(&settings)
 }
 
-/// A pad press calls its memory point; the outcome goes down `status`
-/// for the app to show (this runs on the MIDI thread, not the app's).
-fn handler(deck: Arc<Mutex<Deck>>, status: Sender<String>) -> PadHandler {
-    let status = Mutex::new(status);
+/// What a pad press did, for the app: what to say, and whether it
+/// stored a memory (for the app to save the track's memory).
+pub struct PadNews {
+    pub message: String,
+    pub stored: bool,
+}
+
+/// A pad press calls its memory point, or with none behind it stores
+/// one; the outcome goes down `news` for the app (this runs on the MIDI
+/// thread, not the app's).
+fn handler(deck: Arc<Mutex<Deck>>, news: Sender<PadNews>) -> PadHandler {
+    let news = Mutex::new(news);
     Arc::new(move |pad, down| {
         if !down {
             return;
         }
-        let called = deck.lock().unwrap_or_else(|e| e.into_inner()).call_memory_number(pad);
-        let msg = match called {
-            Some(n) => format!("Memory {n} called"),
-            None => format!("No memory {} on this track", pad + 1),
+        let news_of = |deck: &mut Deck| {
+            if pad < deck.memory_count() {
+                let called = deck.call_memory_number(pad);
+                return PadNews { message: called.map(|n| format!("Memory {n} called")).unwrap_or_default(), stored: false };
+            }
+            if !deck.has_track() {
+                return PadNews { message: "No track loaded".into(), stored: false };
+            }
+            let looping = deck.is_looping();
+            match deck.store_memory_here() {
+                Some(n) if looping => PadNews { message: format!("Loop stored as memory {n}"), stored: true },
+                Some(n) => PadNews { message: format!("Memory {n} stored"), stored: true },
+                None if deck.memory_count() >= MAX_MEMORIES => {
+                    PadNews { message: format!("No room for another memory ({MAX_MEMORIES} at most)"), stored: false }
+                }
+                None => PadNews { message: "Already in memory".into(), stored: false },
+            }
         };
-        let _ = status.lock().unwrap_or_else(|e| e.into_inner()).send(msg);
+        let news_of = news_of(&mut deck.lock().unwrap_or_else(|e| e.into_inner()));
+        if !news_of.message.is_empty() {
+            let _ = news.lock().unwrap_or_else(|e| e.into_inner()).send(news_of);
+        }
     })
 }
 
@@ -68,7 +94,7 @@ fn handler(deck: Arc<Mutex<Deck>>, status: Sender<String>) -> PadHandler {
 /// pad presses report to. `deck` is `None` before the deck number is
 /// known (or in tests): nothing is saved then, and no controller's
 /// built-in pads apply (they're per deck).
-pub fn pad_midi(deck_handle: Arc<Mutex<Deck>>, deck: Option<u8>, config: PadConfig) -> (PadMidi, Receiver<String>) {
+pub fn pad_midi(deck_handle: Arc<Mutex<Deck>>, deck: Option<u8>, config: PadConfig) -> (PadMidi, Receiver<PadNews>) {
     let (tx, rx) = mpsc::channel();
     let save = Box::new(move |c: &PadConfig| match deck {
         Some(n) => save(n, c),
@@ -84,6 +110,30 @@ pub fn pad_midi(deck_handle: Arc<Mutex<Deck>>, deck: Option<u8>, config: PadConf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_pad_stores_a_memory_and_a_full_one_calls_it() {
+        use odj_core::memory::TrackMemory;
+        use odj_core::track::Track;
+        let deck = Arc::new(Mutex::new(Deck::new(48_000)));
+        let (tx, rx) = mpsc::channel();
+        let press = handler(deck.clone(), tx);
+        press(0, true);
+        assert_eq!(rx.try_recv().unwrap().message, "No track loaded");
+        let track = Track::from_samples("t".into(), "t".into(), None, 48_000, vec![0.0; 48_000 * 4]);
+        deck.lock().unwrap().load(Arc::new(track), &TrackMemory::default(), false);
+
+        press(3, true);
+        let news = rx.try_recv().unwrap();
+        assert_eq!((news.message.as_str(), news.stored), ("Memory 1 stored", true), "any empty pad: the next memory");
+        press(3, false);
+        assert!(rx.try_recv().is_err(), "a release does nothing");
+        press(0, true);
+        let news = rx.try_recv().unwrap();
+        assert_eq!((news.message.as_str(), news.stored), ("Memory 1 called", false));
+        press(1, true);
+        assert_eq!(rx.try_recv().unwrap().message, "Already in memory", "the playhead's where memory 1 is");
+    }
 
     #[test]
     fn each_deck_keeps_its_own_device_and_its_own_learned_notes() {

@@ -42,7 +42,7 @@ card. Deck 1 is the left deck and deck 2 the right one.
 
 | Pad mode | What the pads do | With `Shift` |
 |---|---|---|
-| **Hot Cue** | call memories 1–8 | delete that memory |
+| **Hot Cue** | call memories 1–8; an empty pad stores one: the loop playing, or the playhead | delete that memory |
 | **Roll** | hold a loop roll of 1/8, 1/4, 1/2, 1, 2, 4, 8 or 16 beats | |
 | **Slicer** | beatjump back and forward by 1, 2, 4 and 8 beats (as in Mixxx) | |
 | **Sampler** | odj-sampler's pads: the left deck's as pads 1–8, the right deck's as 9–16 | |

@@ -573,7 +573,7 @@ pub struct App {
     /// `midi.rs`. Not connected to anything until [`Self::set_midi`].
     pub midi: PadMidi,
     /// Where pad presses (on the MIDI thread) report what they did.
-    midi_status: mpsc::Receiver<String>,
+    midi_status: mpsc::Receiver<crate::midi::PadNews>,
     /// This deck's number, once known (see [`Self::set_midi`]).
     deck_number: Option<u8>,
     /// The deck section of the controller the pads use, if it has a
@@ -1516,8 +1516,11 @@ impl App {
     /// Shows whatever the MIDI side has to say — a pad press, or Settings'
     /// MIDI tab (a device connected, not plugged in, …).
     pub fn take_midi_status(&mut self) {
-        while let Ok(msg) = self.midi_status.try_recv() {
-            self.set_status(msg);
+        while let Ok(news) = self.midi_status.try_recv() {
+            if news.stored {
+                self.remember();
+            }
+            self.set_status(news.message);
         }
         if let Some(msg) = self.midi.take_status() {
             self.set_status(msg);

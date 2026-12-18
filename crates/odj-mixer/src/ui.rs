@@ -35,6 +35,7 @@ use odj_core::midi::MidiKey;
 use odj_core::tui::{AMBER, DIM, Help, PAGE_HINT, Page, centered, draw_help, key_hint, tab_span, wrap};
 
 use crate::broadcast::{self, Broadcast};
+use crate::recorder::MixRecording;
 use crate::devices::{DeviceKey, Devices, Entry, device_key_string};
 use crate::midi::{self, Learning, Target, Targets};
 use crate::record_mode::{RecordMode, Track, TrackState};
@@ -117,7 +118,9 @@ pub const HELP: &[Page] = &[
             ("+ / -", "Adjust the selected control (Shift: ×4)"),
             ("[ / ]", "Move the crossfader left / right (Shift: ×4): odd-numbered decks on the left, even on the right"),
             ("\\", "Centre the crossfader"),
-            ("R", "Enter multi-track recorder"),
+            ("H", "Cue the selected channel on the headphones, or stop: before its Volume and the crossfader. Needs a DJ controller's sound card as the output"),
+            ("R", "Start recording the mix, exactly what the main output plays, to a new WAV file under ~/.local/share/odj/recordings/ (or stop)"),
+            ("M", "Enter multi-track recorder"),
             ("B", "Start / stop broadcasting the mix to the Icecast or SHOUTcast server set in Settings, Broadcast"),
             ("`", "Settings: pick channels, manage MIDI mappings, pick/change the output or controller"),
         ],
@@ -1026,6 +1029,8 @@ pub fn run(
     let mut midi_checked = Instant::now();
     // `B` on the live screen: the broadcast, while it's on.
     let mut broadcast: Option<Broadcast> = None;
+    // `R` on the live screen: the mix, being recorded.
+    let mut mix_recording: Option<MixRecording> = None;
     let mut broadcast_error: Option<String> = None;
     let mut broadcast_selected = 0usize;
     // `Some(text so far)` while a Broadcast field is being typed into.
@@ -1073,7 +1078,7 @@ pub fn run(
                 midi_conn = None;
                 midi_conn = port.as_deref().and_then(|id| {
                     let routing = routing.clone();
-                    midi::connect(id, targets.clone(), learning.clone(), move |target, t| crate::dispatch(target, t, &routing))
+                    midi::connect(id, name, targets.clone(), learning.clone(), move |target, t| crate::dispatch(target, t, &routing))
                 });
                 let msg = match (&port, &midi_conn) {
                     (None, _) => format!("MIDI controller {name} unplugged"),
@@ -1086,6 +1091,7 @@ pub fn run(
             }
         }
         tend_broadcast(&mut broadcast, &mut broadcast_error, routing, &mut status);
+        tend_mix_recording(&mut mix_recording, routing, &mut status);
         meters.update(controller.as_deref(), &routing.lock().unwrap_or_else(|e| e.into_inner()));
         // A controller's meters need a quicker refresh than the screen
         // does to move smoothly.
@@ -1312,7 +1318,7 @@ pub fn run(
                                 let knobs = set_controller(&name);
                                 targets.replace(knobs.iter().map(|(t, &cc)| (cc, t.clone())).collect());
                                 let dispatch_routing = routing.clone();
-                                midi_conn = midi::connect(&id, targets.clone(), learning.clone(), move |target, t| {
+                                midi_conn = midi::connect(&id, &name, targets.clone(), learning.clone(), move |target, t| {
                                     crate::dispatch(target, t, &dispatch_routing);
                                 });
                                 midi_port = Some(id);
@@ -1548,6 +1554,7 @@ pub fn run(
                 &r,
                 status_text(&status),
                 record_mode.is_capturing(),
+                mix_recording.as_ref().map(MixRecording::elapsed),
                 on_air.as_ref(),
             );
             if help.is_open() {
@@ -1576,7 +1583,8 @@ pub fn run(
                 KeyCode::Char('`') => settings_open = true,
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
                 KeyCode::Char('b' | 'B') => toggle_broadcast(&mut broadcast, routing, &mut status),
-                KeyCode::Char('r' | 'R') => {
+                KeyCode::Char('r' | 'R') => toggle_mix_recording(&mut mix_recording, routing, &mut status),
+                KeyCode::Char('m' | 'M') => {
                     record_mode_open = true;
                     for msg in record_mode.enter(routing) {
                         crate::log::log(&msg);
@@ -1614,6 +1622,15 @@ pub fn run(
                     r.set_crossfader(x + sign * step);
                 }
                 KeyCode::Char('\\') => routing.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(0.5),
+                KeyCode::Char('h' | 'H') if !channels.is_empty() => {
+                    let ch = &channels[selected_channel];
+                    let mut r = routing.lock().unwrap_or_else(|e| e.into_inner());
+                    let cue = !r.is_cued(&ch.key);
+                    r.set_cued(&ch.key, cue);
+                    if cue && !r.cue_available() {
+                        set_status(&mut status, "No headphones to cue on: the output isn't a DJ controller's sound card");
+                    }
+                }
                 KeyCode::Char('+' | '=' | '-') if !channels.is_empty() => {
                     let param = control_param(selected_control);
                     let forward = matches!(k.code, KeyCode::Char('+' | '='));
@@ -1658,6 +1675,7 @@ fn draw_mixer(
     routing: &Routing,
     status: Option<&str>,
     record_mode_capturing: bool,
+    mix_recording: Option<Duration>,
     on_air: Option<&broadcast::State>,
 ) {
     let [main_area, hint_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
@@ -1690,7 +1708,7 @@ fn draw_mixer(
     // `draw_footer`, the formatting (and naming: "Settings"/"quit",
     // not "Preferences"/"exit") every app's footer is meant to follow;
     // see its own doc comment for the convention itself.
-    let mut left = hints_line(&[("←→ ↑↓", "move"), ("+/-", "adjust (Shift ×4)")]);
+    let mut left = hints_line(&[("←→ ↑↓", "move"), ("+/-", "adjust (Shift ×4)"), ("H", "cue")]);
     if let Some(cc) = current_cc {
         left.push_span(Span::styled(format!("  (CC {cc})"), Style::new().fg(DIM)));
     }
@@ -1703,13 +1721,21 @@ fn draw_mixer(
         badges.push(broadcast_badge(state));
         badges.push(Span::raw(" "));
     }
+    if let Some(elapsed) = mix_recording {
+        badges.push(Span::styled(
+            format!(" ● REC {} ", broadcast::clock(elapsed)),
+            Style::new().fg(Color::Black).bg(Color::Red).bold(),
+        ));
+        badges.push(Span::raw(" "));
+    }
     if record_mode_capturing {
-        badges.push(Span::styled(" ● REC ", Style::new().fg(Color::Black).bg(Color::Red).bold()));
+        badges.push(Span::styled(" ● MULTI-TRACK REC ", Style::new().fg(Color::Black).bg(Color::Red).bold()));
     }
     let rec_badge = (!badges.is_empty()).then(|| Line::from(badges));
     let rec_w = rec_badge.as_ref().map_or(0, |l| l.width() as u16);
     let right = hints_line(&[
-        ("R", "multi-track recorder"),
+        ("R", "record"),
+        ("M", "multi-track"),
         ("B", "broadcast"),
         ("`", "settings"),
         ("?", "help"),
@@ -1760,6 +1786,55 @@ fn toggle_broadcast(broadcast: &mut Option<Broadcast>, routing: &Mutex<Routing>,
             *broadcast = Some(Broadcast::start(settings, rate, tap));
             format!("Broadcasting to {to}…")
         }
+    };
+    crate::log::log(&msg);
+    set_status(status, msg);
+}
+
+/// Starts recording the mix, or stops and says where it went.
+fn toggle_mix_recording(recording: &mut Option<MixRecording>, routing: &Mutex<Routing>, status: &mut Option<(String, Instant)>) {
+    let msg = match recording.take() {
+        Some(rec) => match rec.stop() {
+            Ok(path) => format!("Recorded to {}", path.display()),
+            Err(e) => format!("Recording failed: {e}"),
+        },
+        None => {
+            let (rate, tap) = {
+                let r = routing.lock().unwrap_or_else(|e| e.into_inner());
+                (r.main_output_rate(), r.record_tap())
+            };
+            match rate {
+                None => "Nothing to record: no main output is open".to_string(),
+                Some(rate) => match MixRecording::start(tap, rate) {
+                    Ok(rec) => {
+                        *recording = Some(rec);
+                        "Recording the mix…".to_string()
+                    }
+                    Err(e) => format!("Could not start recording: {e}"),
+                },
+            }
+        }
+    };
+    crate::log::log(&msg);
+    set_status(status, msg);
+}
+
+/// Once a tick: stops a recording whose file can't be written, or
+/// whose main output was reopened at another sample rate (the file's
+/// rate can't change halfway), and says why.
+fn tend_mix_recording(recording: &mut Option<MixRecording>, routing: &Mutex<Routing>, status: &mut Option<(String, Instant)>) {
+    let Some(rec) = recording.as_ref() else { return };
+    let rate = routing.lock().unwrap_or_else(|e| e.into_inner()).main_output_rate();
+    let why = if let Some(e) = rec.take_error() {
+        format!("Recording failed: {e}")
+    } else if rate.is_some_and(|r| r != rec.rate()) {
+        "Recording stopped: the main output's sample rate changed".to_string()
+    } else {
+        return;
+    };
+    let msg = match recording.take().map(MixRecording::stop) {
+        Some(Ok(path)) => format!("{why}. Saved to {}", path.display()),
+        _ => why,
     };
     crate::log::log(&msg);
     set_status(status, msg);
@@ -1919,7 +1994,7 @@ fn draw_channel(f: &mut Frame, area: Rect, ch: &Channel, selected: bool, active_
         eq_line("Mid", routing.get_param(&ch.key, Param::Mid), 2),
         eq_line("Low", routing.get_param(&ch.key, Param::Low), 3),
         centred_line("Φ", Param::Filter, 4),
-        Line::from(""),
+        cue_line(routing.is_cued(&ch.key), routing.cue_available()),
     ];
     // How many of `lines`' rows are header rows, not yet the fader/meter
     // itself — both columns start with this many blank rows, so their
@@ -1956,6 +2031,16 @@ fn draw_channel(f: &mut Frame, area: Rect, ch: &Channel, selected: bool, active_
 
     let backlog = routing.input_backlog(&ch.key);
     f.render_widget(Paragraph::new(buffer_lines(buffer_area.width, backlog)), buffer_area);
+}
+
+/// The row above a strip's fader: a `CUE` badge while it's cued on the
+/// headphones — dim when there are none to hear it on.
+fn cue_line(cued: bool, available: bool) -> Line<'static> {
+    if !cued {
+        return Line::from("");
+    }
+    let bg = if available { AMBER } else { DIM };
+    Line::from(Span::styled(" CUE ", Style::new().fg(Color::Black).bg(bg).bold())).alignment(Alignment::Center)
 }
 
 /// One EQ band's slider for [`draw_channel`], `width` cells wide over
@@ -2073,7 +2158,7 @@ const RECORD_WINDOW_SECS: f64 = 30.0;
 const RECORD_ROW_HEIGHT: u16 = 2 + 1 + RECORD_WAVE_ROWS;
 const RECORD_WAVE_ROWS: u16 = 2;
 
-/// Record mode (`R` from the live screen, `M` back): 8 fixed,
+/// Record mode (`M` from the live screen, `M` back): 8 fixed,
 /// full-width track rows ([`draw_record_track`]) instead of
 /// [`draw_mixer`]'s own vertical strips — "horizontal tracks" was the
 /// request, and each row already needs more label room (its assigned
@@ -3266,6 +3351,24 @@ mod tests {
         assert!(failing.contains("Off air: the server refused the password."), "{failing}");
     }
 
+    #[test]
+    fn the_mixer_footer_offers_r_to_record_and_m_for_the_multi_track_and_counts_a_recording() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let routing = Routing::default();
+        let render = |recording: Option<Duration>| {
+            let mut t = Terminal::new(TestBackend::new(140, 10)).unwrap();
+            t.draw(|f| draw_mixer(f, &[], 0, 0, None, &routing, None, false, recording, None)).unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..buf.area.width).map(|x| buf[(x, buf.area.height - 1)].symbol().to_string()).collect::<String>()
+        };
+        let idle = render(None);
+        assert!(idle.contains("R record") && idle.contains("M multi-track"), "{idle}");
+        assert!(!idle.contains("REC"), "{idle}");
+        let recording = render(Some(Duration::from_secs(83)));
+        assert!(recording.contains("● REC 1:23"), "{recording}");
+    }
+
     fn dump_screenshot(name: &str, cols: u16, rows: u16, draw: impl FnOnce(&mut Frame)) {
         use odj_core::tui::to_ansi;
         use ratatui::Terminal;
@@ -3299,7 +3402,7 @@ mod tests {
         let channels =
             [deck_channel("odj-deck-1", "Deck 1"), deck_channel("odj-sampler", "Sampler"), input_channel("mic", "Vocal Mic"), unavailable];
         dump_screenshot("mixer", 120, 40, |f| {
-            draw_mixer(f, &channels, 0, 3, Some(cc(42)), &routing, Some("Could not connect Audio Interface: device busy"), true, None);
+            draw_mixer(f, &channels, 0, 3, Some(cc(42)), &routing, Some("Could not connect Audio Interface: device busy"), false, Some(Duration::from_secs(83)), None);
         });
     }
 

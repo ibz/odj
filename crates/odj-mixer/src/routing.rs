@@ -3,7 +3,7 @@
 //! disappear, or as the main output itself changes — every input goes
 //! to the same output; there is no per-input choice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -14,7 +14,7 @@ use cpal::Stream;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
-use odj_core::audio::{self, Source};
+use odj_core::audio::{self, Route, Source};
 use odj_core::audio_link::{self, Listener};
 use odj_core::filter::{MAX_DB, MIN_DB, SweepFilter, ThreeBandEq};
 
@@ -177,13 +177,19 @@ pub(crate) struct MixedSource {
     crossfader: f32,
     /// The whole mix's level, as [`MixedInput::level`] is an input's.
     level: f32,
-    /// Where the finished mix is copied for a broadcast, on the main
-    /// output only — see [`MasterTap`].
-    master_tap: Option<MasterTap>,
+    /// Where the finished mix is copied, for a broadcast and for a
+    /// recording of the mix, on the main output only — see [`MasterTap`].
+    master_taps: Vec<MasterTap>,
+    /// Whether this output has headphones to cue on (see
+    /// [`Routing::cue_available`]): only then is `cue` mixed.
+    cue_on: bool,
+    /// The headphone cue: every cued input, post-EQ and Filter but
+    /// before its Volume and the crossfader, as a mixer's PFL is.
+    cue: Vec<f32>,
 }
 
 /// A copy of the main output's finished mix, every block of it, for
-/// `broadcast.rs` to encode and send. Shared, so the broadcast can be
+/// `broadcast.rs` to encode and send, or `recorder.rs` to write. Shared, so the broadcast can be
 /// started and stopped (and outlive an output being reopened) without
 /// reaching into the audio callback: the callback only ever `try_lock`s
 /// it, and on contention or overrun simply drops that block.
@@ -209,6 +215,8 @@ struct MixedInput {
     eq: ThreeBandEq,
     filter: SweepFilter,
     side: Option<Side>,
+    /// Sent to the headphones too — see [`MixedSource::cue`].
+    cue: bool,
     /// A record-mode track's capture tap, if one's installed — this
     /// input's own post-EQ, post-volume contribution (exactly what it
     /// already adds into `out`) is pushed here too, every render call.
@@ -258,7 +266,9 @@ impl MixedSource {
             rate,
             crossfader: 0.5,
             level: 0.0,
-            master_tap: None,
+            master_taps: Vec::new(),
+            cue_on: false,
+            cue: Vec::new(),
         }
     }
 
@@ -356,6 +366,7 @@ impl MixedSource {
                 eq: ThreeBandEq::new(rate),
                 filter: SweepFilter::new(rate),
                 side,
+                cue: false,
                 tap: None,
                 muted: false,
                 level: 0.0,
@@ -400,12 +411,24 @@ impl MixedSource {
         self.crossfader = x.clamp(0.0, 1.0);
     }
 
+    /// Cues `key` on the headphones (`true`) or stops — `false` if it
+    /// isn't mixed in.
+    pub(crate) fn set_cue(&mut self, key: &DeviceKey, cue: bool) -> bool {
+        let Some(i) = self.inputs.get_mut(key) else { return false };
+        i.cue = cue;
+        true
+    }
+
     pub(crate) fn level(&self) -> f32 {
         self.level
     }
 }
 
 impl Source for MixedSource {
+    fn cue(&self) -> Option<&[f32]> {
+        self.cue_on.then_some(&self.cue[..])
+    }
+
     fn render(&mut self, out: &mut [f32], _heard_at: f64) {
         out.fill(0.0);
         let frames = out.len() / 2;
@@ -416,6 +439,8 @@ impl Source for MixedSource {
         }
         let scratch = &mut self.scratch[..out.len()];
         let (l, r) = (&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
+        self.cue.clear();
+        self.cue.resize(if self.cue_on { out.len() } else { 0 }, 0.0);
         let rate = self.rate;
         for input in self.inputs.values_mut() {
             let queued = input.cons.occupied_len() as f32 / input.cons.capacity().get() as f32;
@@ -431,7 +456,14 @@ impl Source for MixedSource {
             // Trim is on the way in and the crossfader a second
             // fader on the way out; both only scale, so they're applied
             // along with the volume.
-            let amp = input.volume * 10f32.powf(input.trim_db / 20.0) * crossfade(input.side, self.crossfader);
+            let trim = 10f32.powf(input.trim_db / 20.0);
+            let amp = input.volume * trim * crossfade(input.side, self.crossfader);
+            if input.cue && self.cue_on {
+                for i in 0..frames {
+                    self.cue[i * 2] += l[i] * trim;
+                    self.cue[i * 2 + 1] += r[i] * trim;
+                }
+            }
             // `scratch` is done holding this input's raw, pre-EQ samples
             // the moment `l`/`r` are read above — safe to reuse it right
             // back below for the exact post-EQ, post-volume values a
@@ -498,11 +530,12 @@ impl Source for MixedSource {
         }
         let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         self.level = decay_level(self.level, peak, frames, rate);
-        if let Some(tap) = &self.master_tap
-            && let Ok(mut tap) = tap.try_lock()
-            && let Some(prod) = tap.as_mut()
-        {
-            prod.push_slice(out);
+        for tap in &self.master_taps {
+            if let Ok(mut tap) = tap.try_lock()
+                && let Some(prod) = tap.as_mut()
+            {
+                prod.push_slice(out);
+            }
         }
     }
 }
@@ -560,6 +593,15 @@ pub struct Routing {
     crossfader: f32,
     /// Handed to the main output whenever it's opened — see [`MasterTap`].
     master_tap: MasterTap,
+    /// The same, for a recording of the mix: separate, so recording and
+    /// broadcasting can run at once.
+    record_tap: MasterTap,
+    /// The inputs cued on the headphones, kept here so a cue survives
+    /// its input or the output being reopened.
+    cued: HashSet<DeviceKey>,
+    /// The main output's headphone channels, while it's open on a card
+    /// that has them — see [`cue_available`](Self::cue_available).
+    cue_route: Option<Route>,
 }
 
 impl Default for Routing {
@@ -579,6 +621,9 @@ impl Routing {
             midi_touch: None,
             crossfader: 0.5,
             master_tap: Arc::new(Mutex::new(None)),
+            record_tap: Arc::new(Mutex::new(None)),
+            cued: HashSet::new(),
+            cue_route: None,
         }
     }
 
@@ -586,6 +631,11 @@ impl Routing {
     /// producer in it to start receiving, take it out to stop.
     pub fn master_tap(&self) -> MasterTap {
         self.master_tap.clone()
+    }
+
+    /// The same as [`master_tap`](Self::master_tap), for recording the mix.
+    pub fn record_tap(&self) -> MasterTap {
+        self.record_tap.clone()
     }
 
     /// The crossfader, `0.0` (all the way left, odd-numbered decks only)
@@ -599,6 +649,33 @@ impl Routing {
         for o in self.outputs.values() {
             o.mixed.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(self.crossfader);
         }
+    }
+
+    /// Whether `input` is cued on the headphones.
+    pub fn is_cued(&self, input: &DeviceKey) -> bool {
+        self.cued.contains(input)
+    }
+
+    /// Cues `input` on the headphones, or stops; it stays cued while it
+    /// comes and goes.
+    pub fn set_cued(&mut self, input: &DeviceKey, cue: bool) {
+        if cue {
+            self.cued.insert(input.clone());
+        } else {
+            self.cued.remove(input);
+        }
+        if let Some(r) = self.inputs.get(input)
+            && let Some(o) = self.outputs.get(&r.output)
+        {
+            o.mixed.lock().unwrap_or_else(|e| e.into_inner()).set_cue(input, cue);
+        }
+    }
+
+    /// Whether there are headphones to cue on: the main output is open on
+    /// a card with headphone channels of their own — a DJ controller's
+    /// (`odj_core::midi_profiles::headphones`).
+    pub fn cue_available(&self) -> bool {
+        self.cue_route.is_some() && self.main_output.as_ref().is_some_and(|k| self.outputs.contains_key(k))
     }
 
     /// The main output's level — the whole mix, as heard — `0.0` while
@@ -781,12 +858,16 @@ impl Routing {
                 .resolve(output)
                 .map_err(|e| anyhow::anyhow!("output {}: {e}", crate::devices::short_name(&output.0)))?;
             let host = audio::host();
-            let out = audio::Output::open(&host, &cards, &choice)?;
+            let mut out = audio::Output::open(&host, &cards, &choice)?;
             let rate = out.sample_rate();
             let mut source = MixedSource::new(rate);
             source.set_crossfader(self.crossfader);
             if self.main_output.as_ref() == Some(output) {
-                source.master_tap = Some(self.master_tap.clone());
+                source.master_taps = vec![self.master_tap.clone(), self.record_tap.clone()];
+                let card = &cards[choice.card];
+                self.cue_route = headphones(&card.name, card.channels, output.1);
+                out.set_cue_route(self.cue_route);
+                source.cue_on = self.cue_route.is_some();
             }
             let mixed = Arc::new(Mutex::new(source));
             let stream = out.start(mixed.clone(), self.buffer_frames)?;
@@ -817,7 +898,7 @@ impl Routing {
             }
             let (prod, cons) = HeapRb::<f32>::new(RING_STEREO_SAMPLES).split();
             let (stop, thread) = audio_link::spawn_reader(stream, rate, prod, input.0.clone(), listener);
-            self.outputs.get(output).expect("just ensured").mixed.lock().unwrap_or_else(|e| e.into_inner()).insert(input.clone(), cons, rate);
+            self.insert_input(output, input, cons, rate);
             self.inputs.insert(input.clone(), RoutedInput { output: output.clone(), source: InputSource::Socket { stop, thread: Some(thread) } });
             return Ok(());
         }
@@ -840,9 +921,16 @@ impl Routing {
         let rate = inp.sample_rate();
         // Already present from the `contains_key` check above, or just
         // inserted — either way this output is now known.
-        self.outputs.get(output).expect("just ensured").mixed.lock().unwrap_or_else(|e| e.into_inner()).insert(input.clone(), cons, rate);
+        self.insert_input(output, input, cons, rate);
         self.inputs.insert(input.clone(), RoutedInput { output: output.clone(), source: InputSource::Device { _stream: stream } });
         Ok(())
+    }
+
+    /// Mixes `input` into `output`'s mix, cued if it was before.
+    fn insert_input(&self, output: &DeviceKey, input: &DeviceKey, cons: ringbuf::HeapCons<f32>, rate: u32) {
+        let mut mixed = self.outputs.get(output).expect("just ensured").mixed.lock().unwrap_or_else(|e| e.into_inner());
+        mixed.insert(input.clone(), cons, rate);
+        mixed.set_cue(input, self.cued.contains(input));
     }
 
     fn clear_route(&mut self, input: &DeviceKey) {
@@ -1003,6 +1091,21 @@ impl Routing {
     }
 }
 
+/// The headphone channels of card `name`, with `channels` channels, for
+/// a main output on `main`: a controller's own, unless they're missing
+/// or the master is on them itself.
+fn headphones(name: &str, channels: u16, main: Route) -> Option<Route> {
+    let cue = odj_core::midi_profiles::headphones(name)?;
+    let used = |r: Route| match r {
+        Route::Stereo(l, r) => vec![l, r],
+        Route::Mono(c) => vec![c],
+    };
+    let cue_channels = used(cue);
+    let fits = cue_channels.iter().all(|&c| c < channels);
+    let apart = used(main).iter().all(|c| !cue_channels.contains(c));
+    (fits && apart).then_some(cue)
+}
+
 #[cfg(test)]
 mod tests {
     use ringbuf::traits::{Observer, Producer};
@@ -1075,6 +1178,52 @@ mod tests {
         assert!((mix(0.0) - 1.25).abs() < 1e-4, "left: deck 1 and the card: {}", mix(0.0));
         assert!((mix(1.0) - 0.75).abs() < 1e-4, "right: deck 2 and the card: {}", mix(1.0));
         assert!((mix(0.25) - 1.5).abs() < 1e-4, "a quarter: deck 2 at half: {}", mix(0.25));
+    }
+
+    #[test]
+    fn the_headphones_hear_cued_inputs_before_their_volume_and_the_crossfader() {
+        let mut mixed = MixedSource::new(RATE);
+        let mut producers = Vec::new();
+        for name in ["odj-deck-1", "odj-deck-2"] {
+            let (mut p, c) = input(8);
+            p.push_slice(&[0.5, 0.25]);
+            producers.push(p);
+            mixed.insert(key(name), c, RATE);
+        }
+        mixed.cue_on = true;
+        mixed.set_cue(&key("odj-deck-1"), true);
+        mixed.set(&key("odj-deck-1"), Param::Volume, 0.0);
+        mixed.set(&key("odj-deck-1"), Param::Trim, 6.0);
+        mixed.set_crossfader(1.0);
+        let mut out = [0.0f32; 2];
+        mixed.render(&mut out, 0.0);
+        let cue = mixed.cue().unwrap();
+        let gain = 10f32.powf(0.3);
+        assert!((cue[0] - 0.5 * gain).abs() < 1e-4 && (cue[1] - 0.25 * gain).abs() < 1e-4, "deck 1, trimmed, faded out of the mix: {cue:?}");
+        assert!((out[0] - 0.5).abs() < 1e-4, "the mix is deck 2's alone: {out:?}");
+
+        mixed.cue_on = false;
+        mixed.render(&mut out, 0.0);
+        assert!(mixed.cue().is_none(), "no headphones, no cue");
+    }
+
+    #[test]
+    fn a_controllers_headphones_are_cued_on_unless_the_master_is_on_them() {
+        let card = "DJControl Inpulse 500 Analog Surround 4.0";
+        assert_eq!(headphones(card, 4, Route::Stereo(0, 1)), Some(Route::Stereo(2, 3)));
+        assert_eq!(headphones(card, 4, Route::Stereo(2, 3)), None, "the master on the headphones");
+        assert_eq!(headphones(card, 2, Route::Stereo(0, 1)), None, "a stereo profile has no headphones");
+        assert_eq!(headphones("Built-in Audio", 4, Route::Stereo(0, 1)), None);
+    }
+
+    #[test]
+    fn a_cue_is_kept_while_its_input_isnt_routed() {
+        let mut routing = Routing::default();
+        routing.set_cued(&key("odj-deck-1"), true);
+        assert!(routing.is_cued(&key("odj-deck-1")));
+        assert!(!routing.cue_available(), "nothing open to cue on");
+        routing.set_cued(&key("odj-deck-1"), false);
+        assert!(!routing.is_cued(&key("odj-deck-1")));
     }
 
     #[test]
@@ -1258,7 +1407,7 @@ mod tests {
         let mut mixed = MixedSource::new(RATE);
         let (prod, mut cons) = ringbuf::HeapRb::<f32>::new(8).split();
         let tap: MasterTap = Arc::new(Mutex::new(Some(prod)));
-        mixed.master_tap = Some(tap.clone());
+        mixed.master_taps = vec![tap.clone()];
         let (mut a, a_cons) = input(8);
         mixed.insert(key("A"), a_cons, RATE);
         a.push_slice(&[0.25, 0.5]);

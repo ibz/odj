@@ -3,18 +3,27 @@
 //! [`Recording`] is reused once per actively-capturing record-mode track
 //! (see `record_mode.rs`), not just for one main-output recording — it
 //! knows nothing about `Routing`, only about draining whatever ring
-//! buffer it's handed.
+//! buffer it's handed. [`MixRecording`] wraps one around the main
+//! output's own [`MasterTap`], for `R` on the mixer: the whole mix, to
+//! one stereo file.
 
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ringbuf::traits::Consumer;
+use ringbuf::HeapRb;
+use ringbuf::traits::{Consumer, Split};
 
 use odj_core::wav::WavWriter;
+
+use crate::routing::MasterTap;
+
+/// Seconds of the mix [`MixRecording`]'s ring buffer holds while the
+/// writer thread catches up: plenty for a slow disk.
+const MIX_BUFFER_SECS: usize = 10;
 
 /// How long the writer thread sleeps between polls when there's nothing
 /// to write and it hasn't been told to stop yet.
@@ -91,6 +100,71 @@ impl Drop for Recording {
     }
 }
 
+/// The main output's mix, recorded to one stereo WAV file under
+/// `~/.local/share/odj/recordings/` until [`stop`](Self::stop)ped or
+/// dropped.
+pub struct MixRecording {
+    recording: Recording,
+    tap: MasterTap,
+    rate: u32,
+    since: Instant,
+}
+
+impl MixRecording {
+    /// Starts copying what `tap` receives, interleaved stereo at `rate`,
+    /// to a new timestamped file.
+    pub fn start(tap: MasterTap, rate: u32) -> io::Result<Self> {
+        Self::start_in(&recordings_dir(), tap, rate)
+    }
+
+    fn start_in(dir: &std::path::Path, tap: MasterTap, rate: u32) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let path = mix_path(dir);
+        let (prod, cons) = HeapRb::<f32>::new(rate as usize * 2 * MIX_BUFFER_SECS).split();
+        let recording = Recording::start(path, 2, rate, cons)?;
+        *tap.lock().unwrap_or_else(|e| e.into_inner()) = Some(prod);
+        Ok(Self { recording, tap, rate, since: Instant::now() })
+    }
+
+    /// The sample rate it was started at: the main output's, which can
+    /// change when that's reopened.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// How long it's been recording.
+    pub fn elapsed(&self) -> Duration {
+        self.since.elapsed()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.recording.take_error()
+    }
+
+    /// Takes the tap away, then finishes the file and says where it is.
+    pub fn stop(self) -> io::Result<PathBuf> {
+        self.tap.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.recording.stop()
+    }
+}
+
+fn recordings_dir() -> PathBuf {
+    odj_core::memory::data_dir().join("recordings")
+}
+
+/// `mix-<date>-<time>.wav` in `dir`, with `-2`, `-3`… on a same-second
+/// collision, so a recording never overwrites another.
+fn mix_path(dir: &std::path::Path) -> PathBuf {
+    let base = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
+    let mut path = dir.join(format!("mix-{base}.wav"));
+    let mut n = 1;
+    while path.exists() {
+        n += 1;
+        path = dir.join(format!("mix-{base}-{n}.wav"));
+    }
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +206,29 @@ mod tests {
         for (i, &s) in samples.iter().enumerate() {
             assert!((decoded.samples[i] - s).abs() < 0.01, "sample {i}: {} vs {s}", decoded.samples[i]);
         }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_mix_recording_writes_what_the_tap_receives_until_stopped() {
+        use ringbuf::traits::Producer;
+
+        let root = isolate();
+        let tap: MasterTap = Arc::new(Mutex::new(None));
+        let rec = MixRecording::start_in(&root, tap.clone(), 48_000).unwrap();
+        let samples = [0.1f32, -0.2, 0.3, -0.4];
+        tap.lock().unwrap().as_mut().expect("started, the tap is installed").push_slice(&samples);
+        let path = rec.stop().unwrap();
+        assert!(tap.lock().unwrap().is_none(), "stopping takes the tap away");
+        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("mix-"), "{path:?}");
+
+        let decoded = odj_core::track::decode(&path).unwrap();
+        assert_eq!(decoded.samples.len(), samples.len());
+
+        // A second one in the same second gets a file of its own.
+        let again = MixRecording::start_in(&root, tap.clone(), 48_000).unwrap().stop().unwrap();
+        assert_ne!(again, path);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -66,6 +66,7 @@ keyboard moves along with it too. Load keeps only one open at a time.
 | **EQ High / Mid / Low** | each deck's EQ: flat at the centre click, down to a kill on the left, +6 dB on the right |
 | **Filter** knobs | each deck's **Φ** filter: low-pass left, high-pass right |
 | **Crossfader** | the crossfader: odd decks on the left, even decks on the right |
+| **PFL** (headphone cue) buttons | cue that deck on the headphones, or stop: before its Volume and the crossfader. Lit while cued |
 
 odj-mixer picks the controller at startup without asking.
 
@@ -73,14 +74,18 @@ odj-mixer picks the controller at startup without asking.
 
 - odj-mixer plays on the controller's master out whenever the saved main
   output isn't plugged in.
+- With the controller's sound card as the output, in its 4-channel
+  (Analog Surround 4.0) profile, the master plays on channels 1–2 and the
+  headphone cue on 3–4. The cue/mix knob blending the master into the
+  headphones is the controller's own.
 - Its input is shown as **DJ Controller** in odj-mixer when it's the only
   controller plugged in. It isn't added to the mix on its own: the
   controller already mixes its mic and aux into its master out itself.
 
 #### Lights
 
-- **Buttons:** Play, Cue, Sync and master, Slip, Q, and Loop In / Out while
-  looping.
+- **Buttons:** Play, Cue, Sync and master, Slip, Q, Loop In / Out while
+  looping, and PFL while cued.
 - **Pads:**
   - Hot Cue: which memories the track has.
   - Roll: which roll is held.
@@ -102,7 +107,6 @@ odj to do.
 
 | Control | What it does on the controller | Why not yet |
 |---|---|---|
-| **PFL** (headphone cue) buttons | send a deck to the headphones | odj-mixer has no headphone cue bus |
 | **Vinyl** button and jog wheel touch | scratch mode: touching the top of the wheel holds the track, turning it scratches | odj-player has no scratching. The touch is ignored, and the wheel bends or steps as usual |
 | **Toneplay** pad mode | play the track's cue at different pitches | no pitch-shifted cue playback |
 | **FX** pad mode | effects | odj has no effects besides the filter |
@@ -116,6 +120,8 @@ These follow the Mixxx mapping or a guess, and haven't been checked on a
 real controller:
 
 - the beatmatch guide's lights (notes 0x1C–0x1F on each deck's channel);
+- the PFL buttons and their lights (note 0x0C on each deck's channel),
+  and the headphones being on channels 3–4;
 - the pad colours;
 - the level meters' scale;
 - the jog wheel's search speed;

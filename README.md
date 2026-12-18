@@ -37,8 +37,11 @@ now mixed and MIDI-mappable in software, no cables to run.
   paused, and search or super-search through the track.
 - **Mixer with MIDI** — odj-mixer finds every running deck and the
   sampler on its own, each a channel with Volume, Trim, 3-band EQ and a
-  one-knob filter, with a crossfader between the decks; add a
+  one-knob filter, with a crossfader between the decks and a headphone
+  cue on a DJ controller's sound card; add a
   turntable, synth, drum machine or mic input too, all mappable to MIDI.
+- **Recorder** — one key in odj-mixer records the whole mix, exactly
+  what the main output plays, to a WAV file.
 - **Multi-track recorder** — 8 tracks inside odj-mixer, each freely
   assignable to any routed input and toggled Play/Mute/Record; Play
   tracks loop and overdub live against whatever you're recording next,
@@ -408,7 +411,15 @@ in the middle) and a vertical Volume fader. Under them, the crossfader:
 odd-numbered decks on its left, even ones on its right, anything else
 (the sampler, an input) never faded; `[`/`]` move it (`Shift`: ×4) and `\`
 centres it. A MIDI knob with a centre detent leaves EQ, Trim and Filter
-flat at its centre. A hardware input's title is
+flat at its centre. `H` cues the selected channel on the headphones, or stops
+(a `CUE` badge over its fader shows it): what the headphones hear is the
+channel after its Trim, EQ and Filter but before its Volume and the
+crossfader, as a mixer's PFL is, so a deck can be lined up with its fader
+down. There are headphones to cue on when the output is a DJ controller's
+own sound card with headphone channels: the Hercules DJControl Inpulse 500's,
+in its 4-channel (Analog Surround 4.0) profile, cueing on channels 3–4 while
+the master plays on 1–2. Its PFL buttons cue their decks too, and light
+while they do; its cue/mix knob blends the master in, on the controller. A hardware input's title is
 cut down to whatever's actually different about it compared to every
 other one currently shown — just "2" among several inputs on the same
 interface, "UMC404HD 192k" if what's different is which interface, and
@@ -428,7 +439,16 @@ odj-player's own live screen, the footer's contextual keys sit on the
 left and the globals (`` ` `` settings, `?` help, `Ctrl+C` quit) stay
 pinned to the right.
 
-`R` opens the multi-track recorder: 8 tracks, each recording one of
+`R` starts recording the mix: exactly what the main output plays,
+faders, EQ and crossfader included, streamed to a new stereo WAV file
+as `~/.local/share/odj/recordings/mix-<date>-<time>.wav`. `R` again
+stops it and says where it went; while it runs, the footer shows
+`● REC` and how long. It carries on alongside a broadcast or the
+multi-track recorder, and stops on its own if the main output is
+reopened at another sample rate, since a file's rate can't change
+halfway.
+
+`M` opens the multi-track recorder: 8 tracks, each recording one of
 the channels being mixed, played back together against one shared
 playhead, then bounced down to a single stereo WAV file.
 

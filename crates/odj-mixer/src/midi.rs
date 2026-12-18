@@ -60,6 +60,17 @@ fn param_name(p: Param) -> &'static str {
 /// The crossfader's target key — the one target that isn't an input's.
 pub const CROSSFADER: &str = "crossfader";
 
+/// What a controller's headphone cue button for deck `deck` dispatches:
+/// cue that deck, or stop.
+pub fn cue_target(deck: u8) -> String {
+    format!("cue:{deck}")
+}
+
+/// The deck a [`cue_target`] is for.
+pub fn parse_cue_target(target: &str) -> Option<u8> {
+    target.strip_prefix("cue:")?.parse().ok()
+}
+
 /// The inverse of [`target_key`].
 pub fn parse_target(s: &str) -> Option<Target> {
     let rest = s.strip_prefix("input:")?;
@@ -202,12 +213,15 @@ impl Targets {
 /// sends the very next CC down it instead of dispatching that one.
 pub type Learning = Mutex<Option<mpsc::Sender<MidiKey>>>;
 
-/// Opens `port_id`, calling `dispatch(target, value)` (`value` is
-/// `0.0..=1.0`, the Control Change's absolute position) for every CC
-/// bound in `targets` — except while [`learn`] is pending, when the next
-/// CC is captured for it instead.
+/// Opens `port_id` — controller `name`'s — calling `dispatch(target,
+/// value)` (`value` is `0.0..=1.0`, the Control Change's absolute
+/// position) for every CC bound in `targets`, except while [`learn`] is
+/// pending, when the next CC is captured for it instead; and
+/// `dispatch(cue_target(deck), 1.0)` for each press of one of its
+/// headphone cue buttons (`odj_core::midi_profiles::cue_buttons`).
 pub fn connect(
     port_id: &str,
+    name: &str,
     targets: Arc<Targets>,
     learning: Arc<Learning>,
     dispatch: impl Fn(&str, f32) + Send + 'static,
@@ -215,12 +229,20 @@ pub fn connect(
     let mut input = midir::MidiInput::new("odj").ok()?;
     input.ignore(midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex);
     let port = input.find_port_by_id(port_id)?;
+    let cues = odj_core::midi_profiles::cue_buttons(name);
     input
         .connect(
             &port,
             "odj-mixer-in",
             move |_stamp, message, &mut ()| {
                 let &[status, cc, value, ..] = message else { return };
+                if status & 0xF0 == 0x90 && value > 0 {
+                    let key = MidiKey::from_message(status, cc);
+                    if let Some(&(deck, _)) = cues.iter().find(|(_, k)| *k == key) {
+                        dispatch(&cue_target(deck), 1.0);
+                    }
+                    return;
+                }
                 if status & 0xF0 != 0xB0 {
                     return;
                 }
@@ -430,6 +452,13 @@ mod tests {
                 assert_eq!(parse_target(&key), Some(target));
             }
         }
+    }
+
+    #[test]
+    fn cue_targets_round_trip() {
+        assert_eq!(parse_cue_target(&cue_target(2)), Some(2));
+        assert_eq!(parse_cue_target("crossfader"), None);
+        assert!(parse_target(&cue_target(1)).is_none(), "not a channel's knob");
     }
 
     #[test]

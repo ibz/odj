@@ -367,6 +367,36 @@ pub fn audio_output(name: &str) -> Option<(&'static str, Route)> {
     }
 }
 
+/// The channels of sound card `card_name` its headphones are on, if
+/// it's a known controller's own (see [`audio_output`]): where a
+/// headphone cue goes, while the master plays on the same card.
+pub fn headphones(card_name: &str) -> Option<Route> {
+    // The Inpulse 500's headphones are on 3–4; its cue/mix knob blends
+    // the master in, on the controller itself.
+    card_name.contains("DJControl Inpulse 500").then_some(Route::Stereo(2, 3))
+}
+
+/// `name`'s headphone cue (PFL) buttons, by deck: each sends a Note On
+/// when pressed.
+pub fn cue_buttons(name: &str) -> Vec<(u8, MidiKey)> {
+    match profile(name) {
+        // Note 0x0C on each deck's own channel, as in the Mixxx mapping.
+        Some(Profile::Inpulse500) => [1, 2].into_iter().map(|deck| (deck, MidiKey::from_message(0x90 | deck, 0x0C))).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// `name`'s headphone cue lights, by deck: lit while the deck is cued.
+pub fn cue_lights(name: &str) -> Vec<(u8, Light)> {
+    match profile(name) {
+        // On the buttons' own notes.
+        Some(Profile::Inpulse500) => {
+            [1, 2].into_iter().map(|deck| (deck, Light { status: 0x90 | deck, number: 0x0C, on: 0x7F, off: 0 })).collect()
+        }
+        None => Vec::new(),
+    }
+}
+
 /// Whether sound card `card_name` is a known controller's own (see
 /// [`audio_output`]). Its input isn't mixed in by odj-mixer on its own:
 /// the Inpulse 500 already mixes its mic and aux sockets into its master
@@ -532,6 +562,15 @@ mod tests {
     fn inpulse_plays_on_its_own_master_out() {
         assert_eq!(audio_output(INPULSE), Some(("DJControl Inpulse 500", Route::Stereo(0, 1))));
         assert_eq!(audio_output("SINCO:SINCO SMC-PAD-Master"), None);
+    }
+
+    #[test]
+    fn inpulse_cues_on_its_headphones_from_each_decks_pfl_button() {
+        assert_eq!(headphones("DJControl Inpulse 500 Analog Surround 4.0"), Some(Route::Stereo(2, 3)));
+        assert_eq!(headphones("UMC404HD 192k"), None);
+        assert_eq!(cue_buttons(INPULSE), [(1, MidiKey { channel: Some(1), number: 0x0C }), (2, MidiKey { channel: Some(2), number: 0x0C })]);
+        assert_eq!(cue_lights(INPULSE)[1], (2, Light { status: 0x92, number: 0x0C, on: 0x7F, off: 0 }));
+        assert!(cue_buttons("SINCO:SINCO SMC-PAD-Master").is_empty());
     }
 
     #[test]

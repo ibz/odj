@@ -28,6 +28,13 @@ pub trait Source: Send + 'static {
     /// Fills `out` with interleaved stereo samples, the first of which comes
     /// out of the speakers at `heard_at` on the [`link::now`] clock.
     fn render(&mut self, out: &mut [f32], heard_at: f64);
+
+    /// What the last [`render`](Self::render) put on the headphones —
+    /// interleaved stereo, as long as its `out` — for an output opened
+    /// with a cue route ([`Output::set_cue_route`]). `None`: silence.
+    fn cue(&self) -> Option<&[f32]> {
+        None
+    }
 }
 
 /// Default requested buffer size, in frames; small enough for cue/hot-cue
@@ -415,11 +422,25 @@ pub struct Output {
     /// The card [`verify_route`] should find this stream linked to; `None` for
     /// [`Output::open_default`], which has no specific target to check against.
     target_id: Option<String>,
+    /// Where the source's [`Source::cue`] goes, on the same card: a
+    /// controller's headphones, say, while `route` is its master out.
+    cue_route: Option<Route>,
     /// Errors reported by the stream's callback once it's running.
     pub errors: Errors,
 }
 
 impl Output {
+    /// Plays the source's headphone cue on `route` too, from the next
+    /// [`start`](Self::start) on. Ignored if it's outside the card's
+    /// channels.
+    pub fn set_cue_route(&mut self, route: Option<Route>) {
+        let channels = self.config.channels;
+        self.cue_route = route.filter(|&r| match r {
+            Route::Stereo(l, r) => l.max(r) < channels,
+            Route::Mono(c) => c < channels,
+        });
+    }
+
     /// The system default device, playing on its first two channels.
     pub fn open_default(host: &Host) -> Result<Self> {
         let device = host
@@ -435,6 +456,7 @@ impl Output {
             route,
             name,
             target_id: None,
+            cue_route: None,
             errors: Errors::default(),
         })
     }
@@ -484,6 +506,7 @@ impl Output {
             route: choice.route,
             name: route_label(&card.name, card.channels, choice.route, "Out"),
             target_id: Some(card.id.clone()),
+            cue_route: None,
             errors: Errors::default(),
         })
     }
@@ -504,14 +527,14 @@ impl Output {
     }
 
     fn build<S: Source>(&self, config: &StreamConfig, source: Arc<Mutex<S>>) -> Result<Stream> {
-        let route = self.route;
+        let routes = (self.route, self.cue_route);
         let errors = self.errors.clone();
         match self.format {
-            SampleFormat::F32 => build::<f32, S>(&self.device, config, route, source, errors),
-            SampleFormat::F64 => build::<f64, S>(&self.device, config, route, source, errors),
-            SampleFormat::I16 => build::<i16, S>(&self.device, config, route, source, errors),
-            SampleFormat::I32 => build::<i32, S>(&self.device, config, route, source, errors),
-            SampleFormat::U16 => build::<u16, S>(&self.device, config, route, source, errors),
+            SampleFormat::F32 => build::<f32, S>(&self.device, config, routes, source, errors),
+            SampleFormat::F64 => build::<f64, S>(&self.device, config, routes, source, errors),
+            SampleFormat::I16 => build::<i16, S>(&self.device, config, routes, source, errors),
+            SampleFormat::I32 => build::<i32, S>(&self.device, config, routes, source, errors),
+            SampleFormat::U16 => build::<u16, S>(&self.device, config, routes, source, errors),
             other => Err(anyhow!("unsupported sample format {other}")),
         }
     }
@@ -520,7 +543,7 @@ impl Output {
 fn build<T, S>(
     device: &Device,
     config: &StreamConfig,
-    route: Route,
+    (route, cue_route): (Route, Option<Route>),
     source: Arc<Mutex<S>>,
     errors: Errors,
 ) -> Result<Stream>
@@ -539,11 +562,17 @@ where
             if stereo.len() < frames * 2 {
                 stereo.resize(frames * 2, 0.0);
             }
-            source.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .render(&mut stereo[..frames * 2], heard_at);
+            let mut source = source.lock().unwrap_or_else(|e| e.into_inner());
+            source.render(&mut stereo[..frames * 2], heard_at);
             for (frame, lr) in data.chunks_exact_mut(channels).zip(stereo.chunks_exact(2)) {
                 route_frame(frame, lr, route);
+            }
+            if let Some(cue_route) = cue_route
+                && let Some(cue) = source.cue()
+            {
+                for (frame, lr) in data.chunks_exact_mut(channels).zip(cue.as_chunks::<2>().0) {
+                    add_frame(frame, lr, cue_route);
+                }
             }
         },
         // Printing would corrupt the TUI; reported through `Errors` instead for the app
@@ -565,6 +594,12 @@ where
 /// Writes one stereo frame to the routed channels and silences the rest.
 fn route_frame<T: SizedSample + FromSample<f32>>(frame: &mut [T], lr: &[f32], route: Route) {
     frame.fill(T::EQUILIBRIUM);
+    add_frame(frame, lr, route);
+}
+
+/// Writes one stereo frame to the routed channels of a frame
+/// [`route_frame`] has already filled, leaving the others as they are.
+fn add_frame<T: SizedSample + FromSample<f32>>(frame: &mut [T], lr: &[f32], route: Route) {
     match route {
         Route::Stereo(l, r) => {
             frame[l as usize] = T::from_sample(lr[0]);

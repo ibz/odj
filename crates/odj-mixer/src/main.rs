@@ -257,7 +257,7 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
     let learning: Arc<Learning> = Arc::new(Mutex::new(None));
     let midi_conn = midi_port.as_deref().and_then(|id| {
         let routing = routing.clone();
-        midi::connect(id, targets.clone(), learning.clone(), move |target, t| {
+        midi::connect(id, controller.as_deref().unwrap_or_default(), targets.clone(), learning.clone(), move |target, t| {
             dispatch(target, t, &routing);
         })
     });
@@ -298,6 +298,13 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
 /// when Settings' own MIDI tab switches to a different controller
 /// live, rather than only ever wiring one up here at startup.
 pub(crate) fn dispatch(target: &str, t: f32, routing: &Mutex<Routing>) {
+    if let Some(deck) = midi::parse_cue_target(target) {
+        let key = (odj_core::audio::deck_sink_name(deck), odj_core::audio::Route::Stereo(0, 1));
+        let mut routing = routing.lock().unwrap_or_else(|e| e.into_inner());
+        let cued = routing.is_cued(&key);
+        routing.set_cued(&key, !cued);
+        return;
+    }
     if target == midi::CROSSFADER {
         routing.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(t);
         return;
@@ -320,6 +327,16 @@ mod tests {
         // No panic, no route created out of thin air.
         dispatch("input:card#s0-1:volume", 0.3, &routing);
         assert!(routing.lock().unwrap().output_of(&("card".into(), Route::Stereo(0, 1))).is_none());
+    }
+
+    #[test]
+    fn a_cue_button_toggles_its_decks_cue() {
+        let routing = Mutex::new(Routing::default());
+        let deck = (odj_core::audio::deck_sink_name(2), Route::Stereo(0, 1));
+        dispatch(&midi::cue_target(2), 1.0, &routing);
+        assert!(routing.lock().unwrap().is_cued(&deck));
+        dispatch(&midi::cue_target(2), 1.0, &routing);
+        assert!(!routing.lock().unwrap().is_cued(&deck));
     }
 
     #[test]

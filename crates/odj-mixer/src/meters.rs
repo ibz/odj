@@ -1,13 +1,14 @@
 //! A DJ controller's level meters, driven from the mix: the master's,
 //! and each deck channel's, for a controller with built-in meters
-//! (`odj_core::midi_profiles::meters`). The one picked is the mixer's own
-//! controller if it has meters, else the first plugged-in one that has.
+//! (`odj_core::midi_profiles::meters`), and its headphone cue lights. The
+//! one picked is the mixer's own controller if it has meters, else the
+//! first plugged-in one that has.
 
 use std::time::{Duration, Instant};
 
 use odj_core::audio::{self, Route};
 use odj_core::lights::Lights;
-use odj_core::midi_profiles::{self, Meter};
+use odj_core::midi_profiles::{self, Light, Meter};
 
 use crate::routing::Routing;
 
@@ -28,6 +29,7 @@ struct Open {
     port: Option<String>,
     lights: Lights,
     meters: Vec<(Meter, u8, u8)>,
+    cues: Vec<(u8, Light)>,
 }
 
 impl Meters {
@@ -51,11 +53,15 @@ impl Meters {
                 self.open = wanted.and_then(|(name, port)| {
                     let lights = Lights::open(&name)?;
                     let meters = midi_profiles::meters(&name);
-                    Some(Open { name, port, lights, meters })
+                    let cues = midi_profiles::cue_lights(&name);
+                    Some(Open { name, port, lights, meters, cues })
                 });
             }
         }
-        let Some(Open { lights, meters, .. }) = &mut self.open else { return };
+        let Some(Open { lights, meters, cues, .. }) = &mut self.open else { return };
+        for &(deck, light) in cues.iter() {
+            lights.show(light, routing.is_cued(&(audio::deck_sink_name(deck), Route::Stereo(0, 1))));
+        }
         for &(meter, status, number) in meters.iter() {
             let level = match meter {
                 Meter::Master => routing.master_level(),

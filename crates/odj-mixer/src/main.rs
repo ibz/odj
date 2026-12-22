@@ -285,7 +285,13 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
         &learning,
         midi_conn,
         controller,
-        settings.mixer_active_inputs,
+        // Saved before odj ignored PipeWire's dedup suffix, a key can
+        // still carry one: put each in the form the scan now lists.
+        settings
+            .mixer_active_inputs
+            .iter()
+            .map(|k| devices::parse_device_key(k).map_or_else(|| k.clone(), |key| devices::device_key_string(&key)))
+            .collect(),
         key_release,
     )
 }

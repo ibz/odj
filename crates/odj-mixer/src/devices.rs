@@ -33,10 +33,28 @@ pub fn device_key_string(key: &DeviceKey) -> String {
     format!("{}#{}", key.0, route_tag(key.1))
 }
 
-/// The inverse of [`device_key_string`].
+/// The inverse of [`device_key_string`], minus any PipeWire dedup
+/// suffix saved with the card id (see [`stable_ids`]), so a key saved
+/// as `..._source.53` still names the channel the scan now lists as
+/// `..._source`.
 pub fn parse_device_key(s: &str) -> Option<DeviceKey> {
     let (card_id, tag) = s.rsplit_once('#')?;
-    Some((card_id.to_string(), parse_route_tag(tag)?))
+    Some((strip_dedup_suffix(card_id).to_string(), parse_route_tag(tag)?))
+}
+
+/// Each card id in `ids` as the scan lists it: without the `.N` PipeWire
+/// adds to a node name it already has (see `audio::strip_dedup_suffix`),
+/// which changes every time a card drops off USB and comes back, so a
+/// flapping card keeps the same channels instead of turning up as new
+/// ones each time. Kept only where two cards in the same scan would
+/// otherwise share an id, as two identical interfaces plugged in at
+/// once do. [`Devices::resolve`] finds the live node either way.
+fn stable_ids(ids: &[&str]) -> Vec<String> {
+    let base: Vec<&str> = ids.iter().map(|id| strip_dedup_suffix(id)).collect();
+    ids.iter()
+        .zip(&base)
+        .map(|(id, b)| if base.iter().filter(|x| *x == b).count() == 1 { b.to_string() } else { id.to_string() })
+        .collect()
 }
 
 pub fn route_tag(route: Route) -> String {
@@ -238,6 +256,7 @@ fn run(kind: Kind, entries: &Mutex<Vec<Entry>>, stop: &AtomicBool, listener: Opt
     while !stop.load(Ordering::Relaxed) {
         if let Ok(cards) = scan_cards(kind) {
             let choices = audio::choices(&cards);
+            let ids = stable_ids(&cards.iter().map(Card::id).collect::<Vec<_>>());
             let mut fresh: Vec<Entry> = choices
                 .iter()
                 // A deck's or odj-sampler's virtual sink is stereo-only;
@@ -251,7 +270,7 @@ fn run(kind: Kind, entries: &Mutex<Vec<Entry>>, stop: &AtomicBool, listener: Opt
                 // input *into*, so both are excluded there instead.
                 .filter(|c| kind != Kind::Output || !is_virtual_sink(cards[c.card].id()))
                 .map(|c| Entry {
-                    key: (cards[c.card].id().to_string(), c.route),
+                    key: (ids[c.card].clone(), c.route),
                     label: c.label(&cards, word),
                     available: c.available(&cards),
                 })
@@ -339,6 +358,22 @@ mod tests {
         assert_eq!(short_name("alsa_input.pci-0000_00_1f.3.analog-stereo"), "0000 00 1f");
         assert_eq!(short_name("hw:CARD=D500"), "D500");
         assert_eq!(short_name("odj-deck-1"), "odj-deck-1");
+    }
+
+    #[test]
+    fn a_saved_key_loses_pipewires_dedup_suffix() {
+        assert_eq!(
+            parse_device_key("alsa_input.usb-BEHRINGER_UMC404HD_192k-00.HiFi__Mic2__source.53#m0"),
+            Some(("alsa_input.usb-BEHRINGER_UMC404HD_192k-00.HiFi__Mic2__source".to_string(), Route::Mono(0)))
+        );
+    }
+
+    #[test]
+    fn the_scan_drops_the_dedup_suffix_unless_two_cards_would_then_share_an_id() {
+        let mic = "alsa_input.usb-BEHRINGER_UMC404HD_192k-00.HiFi__Mic1__source";
+        assert_eq!(stable_ids(&[&format!("{mic}.30"), "hw:CARD=D500"]), [mic, "hw:CARD=D500"]);
+        let twins = ["alsa_input.usb-Foo-00.analog-stereo", "alsa_input.usb-Foo-00.analog-stereo.2"];
+        assert_eq!(stable_ids(&twins), twins);
     }
 
     #[test]

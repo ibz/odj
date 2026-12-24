@@ -108,6 +108,24 @@ by pad. Each deck remembers its own device and its own learned pads, so two
 decks can each have their own controller — or each their own half of one
 two-deck controller — without both jumping on one press.
 
+The rest of a deck's controls can be learned on any MIDI controller too,
+from the same tab: `D` on a device lists them — Play / pause, Cue, play
+from the cue, Sync and Sync master, the tempo fader, the jog wheel (and
+it with Shift, searching), loop on / off, reloop / exit, loop in and out,
+loop ½ and ×2, a loop size encoder, beatjump back and forward (by the
+deck's beatjump size), Slip, Quantize, Load and the browse encoder and its
+push. `Enter` learns the one selected: press, turn or move it on the
+controller, and the list moves on to the next. `X` clears one. A button
+can send notes or Control Change (pressed above 0, released at 0). A tempo
+fader or knob runs from slowest at 0 to fastest at 127, within the deck's
+tempo range, and picks up before it moves the tempo, as a DJ controller's
+does. A jog wheel or encoder must be relative, sending 1 and up one way
+and 127 and down the other. Like the pads, they're learned per deck and
+per device, so each deck takes its own half of one controller; on a DJ
+controller odj knows, a learned control replaces the built-in one that
+sends the same. A deck with no pad device uses a plugged-in one with
+deck controls learned for it.
+
 #### DJ controllers
 
 A DJ controller odj knows needs no setup at all: it's recognized by name,

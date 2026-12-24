@@ -576,14 +576,23 @@ pub struct App {
     midi_status: mpsc::Receiver<crate::midi::PadNews>,
     /// This deck's number, once known (see [`Self::set_midi`]).
     deck_number: Option<u8>,
-    /// The deck section of the controller the pads use, if it has a
-    /// built-in one — see `transport.rs`.
+    /// The deck section of the controller the pads use, built in or
+    /// learned, or else of one with deck controls learned for this deck —
+    /// see `transport.rs` and `deck_controls.rs`.
     transport: Option<crate::transport::Transport>,
-    /// The pads' connection (see `PadMidi::connection`) [`Self::transport`]
-    /// was last opened for (or tried, and had no deck section, or wasn't
-    /// plugged in) — so it's only tried again once the pads move to
-    /// another device, or the same one is plugged back in.
-    transport_tried: (Option<String>, u64),
+    /// What [`Self::transport`] was last opened for (or tried, and had no
+    /// deck section, or wasn't plugged in): the pads' connection (see
+    /// `PadMidi::connection`), or the port of the device it fell back to —
+    /// so it's only tried again once that changes, or a control's learned.
+    transport_tried: String,
+    /// The device with deck controls learned for this deck that's plugged
+    /// in, and its port, when the pads have no device: looked for once a
+    /// second (see [`Self::controls_device`]).
+    controls_device: (std::time::Instant, Option<(String, String)>),
+    /// Settings' list of a device's deck controls, while open (`D`).
+    pub deck_controls: Option<crate::deck_controls::Screen>,
+    /// A deck control to learn, for the main loop to run.
+    pub deck_learn: Option<crate::deck_controls::LearnRequest>,
     pub crate_browser: CrateBrowser,
     pub recent_browser: RecentBrowser,
     pub known_tracks_browser: KnownTracksBrowser,
@@ -644,7 +653,10 @@ impl App {
             midi_status,
             deck_number: None,
             transport: None,
-            transport_tried: (None, 0),
+            transport_tried: String::new(),
+            controls_device: (std::time::Instant::now() - std::time::Duration::from_secs(1), None),
+            deck_controls: None,
+            deck_learn: None,
             deck,
             browser,
             memory,
@@ -1230,7 +1242,7 @@ impl App {
         if !self.settings_screen.open {
             return false;
         }
-        if matches!(code, KeyCode::Tab | KeyCode::BackTab) && self.midi.pad_config.is_none() {
+        if matches!(code, KeyCode::Tab | KeyCode::BackTab) && self.midi.pad_config.is_none() && self.deck_controls.is_none() {
             self.settings_screen.tab = match self.settings_screen.tab {
                 SettingsTab::General => SettingsTab::Midi,
                 SettingsTab::Midi => SettingsTab::General,
@@ -1244,6 +1256,15 @@ impl App {
                 KeyCode::Enter => self.toggle_auto_cue(),
                 _ => {}
             },
+            SettingsTab::Midi if self.deck_controls.is_some() => self.deck_controls_key(code),
+            SettingsTab::Midi if matches!(code, KeyCode::Char('d' | 'D')) && self.midi.pad_config.is_none() => {
+                let rows = self.midi.rows();
+                match (rows.get(self.midi.selected), self.deck_number) {
+                    (Some(row), Some(deck)) => self.deck_controls = Some(crate::deck_controls::Screen::open(deck, row.name.clone())),
+                    (None, _) => {}
+                    (_, None) => self.set_status("Deck controls need the deck's number: it isn't known yet"),
+                }
+            }
             SettingsTab::Midi => {
                 let consumed = self.midi.key(code);
                 self.take_midi_status();
@@ -1251,6 +1272,39 @@ impl App {
             }
         }
         true
+    }
+
+    /// A key on Settings' deck controls list (`D`): `Esc` backs out of it.
+    fn deck_controls_key(&mut self, code: KeyCode) {
+        let Some(screen) = &mut self.deck_controls else { return };
+        if matches!(code, KeyCode::Esc | KeyCode::Char('`')) {
+            self.deck_controls = None;
+            return;
+        }
+        let clearing = matches!(code, KeyCode::Char('x' | 'X') | KeyCode::Delete | KeyCode::Backspace);
+        match screen.key(code) {
+            Ok(Some(req)) => self.deck_learn = Some(req),
+            Ok(None) if clearing => self.transport_tried.clear(),
+            Ok(None) => {}
+            Err(msg) => self.set_status(msg),
+        }
+    }
+
+    /// Saves what learning deck control `req` captured, if anything, and
+    /// moves on to the next control in the list.
+    pub fn finish_deck_learn(&mut self, req: crate::deck_controls::LearnRequest, learned: Option<odj_core::memory::LearnedControl>) {
+        let (Some(c), Some(screen)) = (learned, &mut self.deck_controls) else { return };
+        if screen.device != req.device {
+            return;
+        }
+        let label = crate::deck_controls::LEARNABLE[req.index].label;
+        let msg = match screen.set(req.index, Some(c)) {
+            Ok(()) => format!("{label}: {}", crate::deck_controls::describe(c)),
+            Err(e) => format!("Could not save {label}: {e}"),
+        };
+        screen.selected = (req.index + 1).min(crate::deck_controls::LEARNABLE.len() - 1);
+        self.transport_tried.clear();
+        self.set_status(msg);
     }
 
     pub fn loading(&self) -> Option<String> {
@@ -1411,12 +1465,22 @@ impl App {
     /// tempo fader, …), if it has a built-in one for this deck, and
     /// handles whatever its buttons had to say.
     fn update_transport(&mut self) {
-        let (device, connection) = self.midi.connection();
-        if (device, connection) != (self.transport_tried.0.as_deref(), self.transport_tried.1) {
-            self.transport_tried = (device.map(str::to_string), connection);
+        let (pads, connection) = self.midi.connection();
+        let (device, tried) = match pads {
+            Some(device) => (Some(device.to_string()), format!("pads {device} {connection}")),
+            None => match self.controls_device() {
+                Some((device, port)) => (Some(device.clone()), format!("controls {device} {port}")),
+                None => (None, "none".to_string()),
+            },
+        };
+        if tried != self.transport_tried {
+            self.transport_tried = tried;
             self.transport = None; // dark first, should it be the same controller replugged
-            self.transport = match (&self.midi.device, self.deck_number) {
-                (Some(device), Some(n)) => crate::transport::open(device, n, self.deck.clone()),
+            self.transport = match (device, self.deck_number) {
+                (Some(device), Some(n)) => {
+                    let learned = crate::deck_controls::learned(n, &device);
+                    crate::transport::open(&device, n, self.deck.clone(), learned)
+                }
                 _ => None,
             };
         }
@@ -1432,6 +1496,19 @@ impl App {
                 crate::transport::Event::Browse(b) => self.controller_browse(b),
             }
         }
+    }
+
+    /// The first plugged-in device with deck controls learned for this
+    /// deck, and its port — looked for at most once a second.
+    fn controls_device(&mut self) -> Option<&(String, String)> {
+        let n = self.deck_number?;
+        if self.controls_device.0.elapsed() >= std::time::Duration::from_secs(1) {
+            let found = crate::deck_controls::devices(n)
+                .into_iter()
+                .find_map(|device| odj_core::midi::port_id_for(&device).map(|port| (device, port)));
+            self.controls_device = (std::time::Instant::now(), found);
+        }
+        self.controls_device.1.as_ref()
     }
 
     /// Shows the deck on its controller's lights, if it has any.
@@ -2609,6 +2686,41 @@ mod tests {
         assert!(app.midi.pad_config.is_none());
         press(&mut app, KeyCode::Esc, false);
         assert!(!app.settings_screen.is_open(), "second Esc closes Settings");
+    }
+
+    #[test]
+    fn d_lists_a_devices_deck_controls_to_learn_and_clear() {
+        use odj_core::memory::LearnedControl;
+        use odj_core::midi_profiles::{DeckControl, MessageKind};
+        let mut app = app();
+        app.deck_number = Some(201);
+        press(&mut app, KeyCode::Char('`'), false);
+        press(&mut app, KeyCode::Tab, false);
+        let device = "zzz-deck-controls";
+        app.midi.config.set_pad_notes_for(device.into(), [None; odj_core::pad_midi::PADS]);
+        app.midi.selected = app.midi.rows().iter().position(|r| r.name == device).expect("listed");
+        press(&mut app, KeyCode::Char('d'), false);
+        assert_eq!(app.deck_controls.as_ref().map(|s| s.device.as_str()), Some(device));
+        press(&mut app, KeyCode::Tab, false);
+        assert_eq!(app.settings_screen.tab, SettingsTab::Midi, "no tab switching in the deck controls");
+
+        // Learning Play (the first control) saves it and moves on to Cue.
+        let play = LearnedControl { kind: MessageKind::Cc, key: odj_core::midi::MidiKey::from_message(0xB0, 20) };
+        app.finish_deck_learn(crate::deck_controls::LearnRequest { device: device.into(), port_id: String::new(), index: 0 }, Some(play));
+        assert_eq!(crate::deck_controls::learned(201, device), [(MessageKind::Cc, play.key, DeckControl::Play)]);
+        assert_eq!(app.deck_controls.as_ref().unwrap().selected, 1);
+        // The same control learned for Cue moves it off Play.
+        app.finish_deck_learn(crate::deck_controls::LearnRequest { device: device.into(), port_id: String::new(), index: 1 }, Some(play));
+        assert_eq!(crate::deck_controls::learned(201, device), [(MessageKind::Cc, play.key, DeckControl::Cue)]);
+        press(&mut app, KeyCode::Up, false);
+        press(&mut app, KeyCode::Char('x'), false);
+        assert!(crate::deck_controls::learned(201, device).is_empty(), "X clears it");
+        assert!(crate::deck_controls::devices(201).is_empty(), "nothing left learned: the device is dropped");
+
+        press(&mut app, KeyCode::Esc, false);
+        assert!(app.deck_controls.is_none() && app.settings_screen.is_open(), "first Esc only backs out");
+        press(&mut app, KeyCode::Esc, false);
+        assert!(!app.settings_screen.is_open());
     }
 
     #[test]

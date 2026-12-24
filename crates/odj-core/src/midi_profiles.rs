@@ -56,12 +56,18 @@ pub enum DeckControl {
     LoopOut,
     /// A relative encoder: turned left halves the loop, right doubles it.
     LoopSize,
+    /// A button halving the loop (or the loop size, not looping).
+    LoopHalve,
+    /// A button doubling the loop (or the loop size, not looping).
+    LoopDouble,
     Slip,
     Quantize,
     /// The tempo fader's coarse 7 bits (its 14-bit value's high half).
     PitchCoarse,
     /// The tempo fader's fine 7 bits (the low half).
     PitchFine,
+    /// A plain 7-bit tempo fader or knob: 0 slowest, 127 fastest.
+    Tempo,
     /// A relative jog wheel: 1 (clockwise) or 127 (anticlockwise) per tick.
     Jog,
     /// The jog wheel with Shift held: searches through the track.
@@ -74,6 +80,10 @@ pub enum DeckControl {
     Roll(u8),
     /// A pad jumping this many beats (negative: back).
     BeatJump(i8),
+    /// Beatjump back by the deck's beatjump size, as the keys do.
+    JumpBack,
+    /// Beatjump forward by the deck's beatjump size.
+    JumpForward,
     /// Deletes memory point n (0-based).
     DeleteMemory(u8),
     /// This deck's Load button.
@@ -92,13 +102,24 @@ pub enum DeckControl {
     BrowseShiftPush,
 }
 
+impl DeckControl {
+    /// Whether it's a button (pressed and released) rather than a fader,
+    /// knob, encoder or wheel sending values. A button that sends Control
+    /// Change rather than notes, as many controllers' do, is pressed by a
+    /// value above 0 and released by 0.
+    pub fn is_button(self) -> bool {
+        use DeckControl::*;
+        !matches!(self, LoopSize | PitchCoarse | PitchFine | Tempo | Jog | JogSearch | Browse | BrowseShift)
+    }
+}
+
 /// The loop roll sizes a controller's Roll pads hold, in beats, pad 1 first.
 pub const ROLL_BEATS: [f64; 8] = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
 
 /// Whether a control sends Note On/Off (a button) or Control Change (a
 /// fader, knob or wheel) — the same number can mean different controls
 /// in each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MessageKind {
     Note,
     Cc,

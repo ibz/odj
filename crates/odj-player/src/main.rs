@@ -1,5 +1,6 @@
 mod actions;
 mod app;
+mod deck_controls;
 mod engine;
 mod midi;
 mod stretch;
@@ -326,6 +327,11 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, errors: &audio::Errors) ->
         // Settings' MIDI tab asked to learn pads: walk through them here,
         // where drawing a temporary screen is possible.
         odj_core::pad_midi::run_pending_learns(terminal, &mut app.midi)?;
+        // …or a deck control.
+        if let Some(req) = app.deck_learn.take() {
+            let learned = deck_controls::learn(terminal, &req.port_id, deck_controls::LEARNABLE[req.index].label)?;
+            app.finish_deck_learn(req, learned);
+        }
         app.take_midi_status();
     }
     Ok(())

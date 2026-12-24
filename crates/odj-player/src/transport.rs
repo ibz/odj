@@ -163,11 +163,21 @@ fn lit(light: DeckLight, snap: &Snapshot, tempo_guide: Option<f64>) -> bool {
     }
 }
 
-/// Opens deck `deck_n`'s controls on controller `device`, if it has a
-/// built-in mapping for that deck and is plugged in.
-pub fn open(device: &str, deck_n: u8, deck: Arc<Mutex<Deck>>) -> Option<Transport> {
-    let controls: HashMap<(MessageKind, MidiKey), DeckControl> =
-        midi_profiles::deck_controls(device, deck_n).into_iter().map(|(kind, key, c)| ((kind, key), c)).collect();
+/// Opens deck `deck_n`'s controls on controller `device`, if it's plugged
+/// in and has any for that deck: built in, or learned (`learned`, see
+/// `deck_controls.rs`), a learned one taking the place of whatever built-in
+/// one sends the same.
+pub fn open(
+    device: &str,
+    deck_n: u8,
+    deck: Arc<Mutex<Deck>>,
+    learned: Vec<(MessageKind, MidiKey, DeckControl)>,
+) -> Option<Transport> {
+    let controls: HashMap<(MessageKind, MidiKey), DeckControl> = midi_profiles::deck_controls(device, deck_n)
+        .into_iter()
+        .chain(learned)
+        .map(|(kind, key, c)| ((kind, key), c))
+        .collect();
     if controls.is_empty() {
         return None;
     }
@@ -218,6 +228,17 @@ fn decode(message: &[u8], controls: &HashMap<(MessageKind, MidiKey), DeckControl
         _ => return None,
     };
     let control = *controls.get(&(kind, MidiKey::from_message(status, number)))?;
+    // A button sending Control Change: pressed above 0, released at 0.
+    let input = match input {
+        Input::Value(v) if control.is_button() => {
+            if v > 0 {
+                Input::Down
+            } else {
+                Input::Up
+            }
+        }
+        input => input,
+    };
     Some((control, input))
 }
 
@@ -284,6 +305,8 @@ impl State {
                 }
             }
             (LoopSize, Input::Value(v)) => self.resize_loop(deck, if v > 64 { 0.5 } else { 2.0 }),
+            (LoopHalve, Input::Down) => self.resize_loop(deck, 0.5),
+            (LoopDouble, Input::Down) => self.resize_loop(deck, 2.0),
             (Slip, Input::Down) => self.say(Event::Status(crate::actions::toggle_slip(deck))),
             (Quantize, Input::Down) => self.say(Event::Status(crate::actions::toggle_quantize(deck))),
             (PitchCoarse, Input::Value(v)) => self.pitch_coarse = v,
@@ -291,8 +314,10 @@ impl State {
             // position is known once it's in.
             (PitchFine, Input::Value(v)) => {
                 self.pitch_fine = v;
-                self.move_tempo_fader(deck);
+                let position = (f64::from(self.pitch_coarse) * 128.0 + f64::from(self.pitch_fine)) / 16383.0;
+                self.move_tempo_fader(deck, position);
             }
+            (Tempo, Input::Value(v)) => self.move_tempo_fader(deck, f64::from(v) / 127.0),
             // Adjusting a loop's out point (Loop Out pressed while
             // looping), the jog moves it, as on a CDJ.
             (Jog, Input::Value(v)) if deck.is_adjusting_loop() => deck.adjust_loop(relative(v) * JOG_PAUSED_FRAMES),
@@ -326,6 +351,11 @@ impl State {
                     self.say(Event::Status("Beatjump needs a beat grid (tap the BPM with A)"));
                 }
             }
+            (JumpBack | JumpForward, Input::Down) => {
+                if !deck.beat_jump(if control == JumpBack { -1.0 } else { 1.0 }) {
+                    self.say(Event::Status("Beatjump needs a beat grid (tap the BPM with A)"));
+                }
+            }
             (DeleteMemory(i), Input::Down) => {
                 if deck.delete_memory_number(usize::from(i)) {
                     self.say(Event::MemoryDeleted(i));
@@ -351,8 +381,8 @@ impl State {
     /// deck's actual tempo, or moved across it. From then on it follows
     /// the fader however fast it moves, until something else (the keys,
     /// sync) changes the tempo, when it has to be picked up again.
-    fn move_tempo_fader(&mut self, deck: &mut Deck) {
-        let position = (f64::from(self.pitch_coarse) * 128.0 + f64::from(self.pitch_fine)) / 16383.0;
+    /// `position` is the fader's, from 0 (slowest) to 1 (fastest).
+    fn move_tempo_fader(&mut self, deck: &mut Deck, position: f64) {
         let (tempo, range) = deck.tempo_fader();
         let max = range.percent();
         let target = (position * 2.0 - 1.0) * max;
@@ -411,6 +441,44 @@ mod tests {
         assert_eq!(fader(&mut state, &mut deck, 12000), 0.0);
         let tempo = fader(&mut state, &mut deck, 4000);
         assert!(tempo < -4.0, "crossed 0% on the way: picked up, now {tempo}");
+    }
+
+    #[test]
+    fn a_learned_button_sending_control_change_presses_above_0_and_releases_at_0() {
+        let controls = HashMap::from([
+            ((MessageKind::Cc, MidiKey::from_message(0xB0, 20)), DeckControl::Cue),
+            ((MessageKind::Cc, MidiKey::from_message(0xB0, 21)), DeckControl::Tempo),
+        ]);
+        assert_eq!(decode(&[0xB0, 20, 127], &controls), Some((DeckControl::Cue, Input::Down)));
+        assert_eq!(decode(&[0xB0, 20, 0], &controls), Some((DeckControl::Cue, Input::Up)));
+        assert_eq!(decode(&[0xB0, 21, 0], &controls), Some((DeckControl::Tempo, Input::Value(0))), "a fader keeps its value");
+    }
+
+    #[test]
+    fn a_plain_tempo_fader_runs_from_slowest_to_fastest_and_picks_up_too() {
+        let mut deck = Deck::new(48_000);
+        let mut state = State::default();
+        let fader = |state: &mut State, deck: &mut Deck, value: u8| {
+            state.act(deck, DeckControl::Tempo, Input::Value(value));
+            deck.tempo_fader().0
+        };
+        // Far from 0% at first: not picked up.
+        assert_eq!(fader(&mut state, &mut deck, 127), 0.0);
+        assert!(fader(&mut state, &mut deck, 64).abs() < 0.2, "near the middle: picked up");
+        assert!((fader(&mut state, &mut deck, 127) - 10.0).abs() < 1e-9, "127 is fastest");
+        assert!((fader(&mut state, &mut deck, 0) + 10.0).abs() < 1e-9, "0 is slowest");
+    }
+
+    #[test]
+    fn loop_halve_and_double_buttons_resize_the_loop() {
+        let mut deck = Deck::new(48_000);
+        let mut state = State::default();
+        let size = deck.loop_size;
+        state.act(&mut deck, DeckControl::LoopDouble, Input::Down);
+        assert_eq!(deck.loop_size, size * 2.0);
+        state.act(&mut deck, DeckControl::LoopHalve, Input::Down);
+        state.act(&mut deck, DeckControl::LoopHalve, Input::Down);
+        assert_eq!(deck.loop_size, size / 2.0);
     }
 
     #[test]

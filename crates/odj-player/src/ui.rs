@@ -745,8 +745,8 @@ fn draw_settings(f: &mut Frame, app: &App) {
     let block = Block::bordered().title(" Settings ").border_style(Style::new().fg(AMBER));
     let hints: &[&'static str] = match tab {
         SettingsTab::General => &["Enter toggle", "Tab MIDI", "Esc close"],
-        SettingsTab::Midi if app.midi.pad_config.is_some() => &["Enter learn", "X clear", "Esc back"],
-        SettingsTab::Midi => &["Enter use", "C configure", "X forget mappings", "Tab General", "Esc close"],
+        SettingsTab::Midi if app.midi.pad_config.is_some() || app.deck_controls.is_some() => &["Enter learn", "X clear", "Esc back"],
+        SettingsTab::Midi => &["Enter use", "C pads", "D deck controls", "X forget pads", "Tab General", "Esc close"],
     };
     let inner = hinted_box(f, area, block, hints);
     let [tabs_area, _, body] =
@@ -764,7 +764,10 @@ fn draw_settings(f: &mut Frame, app: &App) {
             let mut state = ListState::default().with_selected(Some(0));
             f.render_stateful_widget(list, body, &mut state);
         }
-        SettingsTab::Midi => app.midi.draw(f, body, |pad| Some(format!("→ memory {}", pad + 1))),
+        SettingsTab::Midi => match &app.deck_controls {
+            Some(screen) => screen.draw(f, body),
+            None => app.midi.draw(f, body, |pad| Some(format!("→ memory {}", pad + 1))),
+        },
     }
 }
 

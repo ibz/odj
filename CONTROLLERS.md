@@ -9,7 +9,11 @@ odj adds is given to it the next time it's seen, without touching any
 mapping changed since.
 
 Any other MIDI controller can still be used by learning its controls in
-Settings (see the [README](README.md)).
+Settings (see the [README](README.md)): in odj-player, the memory pads
+(`C`) and the deck controls (`D`: Play, Cue, Sync, the tempo fader, the
+jog wheel, the loop and beatjump buttons, the browser); in odj-mixer, each
+channel's knobs and faders and the crossfader. The headphone cue (PFL)
+buttons can't be learned yet.
 
 Supported so far:
 

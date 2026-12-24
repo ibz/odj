@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::grid::BeatGrid;
 use crate::midi::MidiKey;
+use crate::midi_profiles::MessageKind;
 use crate::track::Track;
 
 const VERSION: u32 = 1;
@@ -205,6 +206,14 @@ impl Default for BroadcastSettings {
 /// always through a full read-modify-write of this whole struct (see
 /// [`load_settings`]/[`save_settings`]), so one app's save never
 /// clobbers another's fields.
+/// A deck control learned on a controller: whether it sends notes or
+/// Control Change, and which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearnedControl {
+    pub kind: MessageKind,
+    pub key: MidiKey,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -275,6 +284,13 @@ pub struct Settings {
     /// same shape as `sampler_midi_controllers` within a deck. A pad calls
     /// the memory point with its own number. odj-player.
     pub player_midi_deck_controllers: HashMap<u8, HashMap<String, HashMap<usize, MidiKey>>>,
+    /// Each deck control learned on a controller (Play, Cue, the tempo
+    /// fader, …), per deck number, then per device, then by the control's
+    /// own id (see `odj_player::deck_controls`): what it sends. On top of
+    /// a known controller's built-in ones, which a learned one replaces.
+    /// odj-player.
+    #[serde(default)]
+    pub player_midi_deck_controls: HashMap<u8, HashMap<String, HashMap<String, LearnedControl>>>,
     /// Hardware inputs added to the mix, by their stable device key (see
     /// `odj_mixer::devices::device_key_string` — not a display label,
     /// which can change) — restored at startup so a previous session's
@@ -369,6 +385,7 @@ impl Default for Settings {
             player_midi_last: HashMap::new(),
             player_midi_controllers: HashMap::new(),
             player_midi_deck_controllers: HashMap::new(),
+            player_midi_deck_controls: HashMap::new(),
             mixer_active_inputs: HashSet::new(),
             mixer_output: None,
             mixer_buffer_frames: DEFAULT_MIXER_BUFFER_FRAMES,

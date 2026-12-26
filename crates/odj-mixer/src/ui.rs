@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use midir::MidiInputConnection;
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -118,6 +117,7 @@ pub const HELP: &[Page] = &[
             ("+ / -", "Adjust the selected control (Shift: ×4)"),
             ("[ / ]", "Move the crossfader left / right (Shift: ×4): odd-numbered decks on the left, even on the right"),
             ("\\", "Centre the crossfader"),
+            (", / .", "Master volume down / up (Shift: ×4): the whole mix, but not the headphone cue"),
             ("H", "Cue the selected channel on the headphones, or stop: before its Volume and the crossfader. Needs a DJ controller's sound card as the output"),
             ("R", "Start recording the mix, exactly what the main output plays, to a new WAV file under ~/.local/share/odj/recordings/ (or stop)"),
             ("M", "Enter multi-track recorder"),
@@ -908,7 +908,10 @@ fn build_controller_mapping_rows(channel_rows: &[ChannelRow], saved: &HashMap<St
         label: "Crossfader".to_string(),
         target: midi::CROSSFADER.to_string(),
     };
-    std::iter::once(crossfader)
+    let master =
+        ParamRow { cc: saved.get(midi::MASTER).copied(), label: "Master volume".to_string(), target: midi::MASTER.to_string() };
+    [crossfader, master]
+        .into_iter()
         .chain(keys.into_iter().flat_map(|(key, label)| {
             (0..CONTROLS).map(control_param).map(move |param| {
                 let target = midi::target_key(&Target { input: key.clone(), param });
@@ -991,7 +994,7 @@ pub fn run(
     routing: &Arc<Mutex<Routing>>,
     targets: &Arc<Targets>,
     learning: &Arc<Learning>,
-    #[allow(unused_variables)] mut midi_conn: Option<MidiInputConnection<()>>,
+    #[allow(unused_variables)] mut midi_conn: Option<midi::Connection>,
     mut controller: Option<String>,
     mut active_inputs: HashSet<String>,
     key_release: bool,
@@ -1023,6 +1026,7 @@ pub fn run(
     // shown for.
     let mut status: Option<(String, Instant)> = None;
     let mut meters = crate::meters::Meters::default();
+    let mut display = crate::display::Display::new();
     // The port `midi_conn` listens on: a replugged controller comes back
     // on a new one, and needs connecting again.
     let mut midi_port = midi_conn.as_ref().and(controller.as_deref()).and_then(odj_core::midi::port_id_for);
@@ -1035,8 +1039,10 @@ pub fn run(
     let mut broadcast_selected = 0usize;
     // `Some(text so far)` while a Broadcast field is being typed into.
     let mut broadcast_edit: Option<String> = None;
+    let mut master_saver = MasterSaver::new(routing.lock().unwrap_or_else(|e| e.into_inner()).master());
 
     loop {
+        master_saver.tend(routing.lock().unwrap_or_else(|e| e.into_inner()).master(), Instant::now());
         let in_entries = devices_in.entries();
         let deck_entries = devices_deck.entries();
         {
@@ -1078,7 +1084,15 @@ pub fn run(
                 midi_conn = None;
                 midi_conn = port.as_deref().and_then(|id| {
                     let routing = routing.clone();
-                    midi::connect(id, name, targets.clone(), learning.clone(), move |target, t| crate::dispatch(target, t, &routing))
+                    let current_routing = routing.clone();
+                    midi::connect(
+                        id,
+                        name,
+                        targets.clone(),
+                        learning.clone(),
+                        move |target, t| crate::dispatch(target, t, &routing),
+                        move |target| crate::current(target, &current_routing),
+                    )
                 });
                 let msg = match (&port, &midi_conn) {
                     (None, _) => format!("MIDI controller {name} unplugged"),
@@ -1091,8 +1105,16 @@ pub fn run(
             }
         }
         tend_broadcast(&mut broadcast, &mut broadcast_error, routing, &mut status);
+        if RECORD_PRESSED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            toggle_mix_recording(&mut mix_recording, routing, &mut status);
+        }
         tend_mix_recording(&mut mix_recording, routing, &mut status);
-        meters.update(controller.as_deref(), &routing.lock().unwrap_or_else(|e| e.into_inner()));
+        meters.update(controller.as_deref(), &routing.lock().unwrap_or_else(|e| e.into_inner()), mix_recording.is_some());
+        display.update(
+            controller.as_deref(),
+            &routing.lock().unwrap_or_else(|e| e.into_inner()),
+            mix_recording.as_ref().map(MixRecording::elapsed),
+        );
         // A controller's meters need a quicker refresh than the screen
         // does to move smoothly.
         let tick = Duration::from_millis(if meters.is_open() { 40 } else { 100 });
@@ -1318,9 +1340,15 @@ pub fn run(
                                 let knobs = set_controller(&name);
                                 targets.replace(knobs.iter().map(|(t, &cc)| (cc, t.clone())).collect());
                                 let dispatch_routing = routing.clone();
-                                midi_conn = midi::connect(&id, &name, targets.clone(), learning.clone(), move |target, t| {
-                                    crate::dispatch(target, t, &dispatch_routing);
-                                });
+                                let current_routing = routing.clone();
+                                midi_conn = midi::connect(
+                                    &id,
+                                    &name,
+                                    targets.clone(),
+                                    learning.clone(),
+                                    move |target, t| crate::dispatch(target, t, &dispatch_routing),
+                                    move |target| crate::current(target, &current_routing),
+                                );
                                 midi_port = Some(id);
                                 controller = Some(name);
                             }
@@ -1622,6 +1650,15 @@ pub fn run(
                     r.set_crossfader(x + sign * step);
                 }
                 KeyCode::Char('\\') => routing.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(0.5),
+                // `<`/`>` are what some terminals report for Shift+`,`/`.`.
+                KeyCode::Char(c @ (',' | '.' | '<' | '>')) => {
+                    let shift = k.modifiers.contains(KeyModifiers::SHIFT) || matches!(c, '<' | '>');
+                    let step = if shift { CROSSFADER_STEP * 4.0 } else { CROSSFADER_STEP };
+                    let sign = if matches!(c, '.' | '>') { 1.0 } else { -1.0 };
+                    let mut r = routing.lock().unwrap_or_else(|e| e.into_inner());
+                    let gain = r.master();
+                    r.set_master(gain + sign * step);
+                }
                 KeyCode::Char('h' | 'H') if !channels.is_empty() => {
                     let ch = &channels[selected_channel];
                     let mut r = routing.lock().unwrap_or_else(|e| e.into_inner());
@@ -1688,15 +1725,18 @@ fn draw_mixer(
         ]);
         f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), main_area);
     } else {
-        // The crossfader, under the strips, once there's a deck for it to
-        // fade.
+        // Under the strips: the crossfader, once there's a deck for it to
+        // fade, and the master volume.
         let has_decks = channels.iter().any(|ch| ch.group == Group::Deck && audio::deck_number(&ch.key.0).is_some());
-        let [strips_area, crossfader_area] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(u16::from(has_decks))]).areas(main_area);
+        let [strips_area, crossfader_area] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(main_area);
+        let mut line = if has_decks { crossfader_line(routing.crossfader()) } else { Line::default() };
         if has_decks {
-            let line = crossfader_line(routing.crossfader());
-            f.render_widget(Paragraph::new(line.clone()), centred_on(crossfader_area, line.width() as u16));
+            line.push_span(Span::raw("    "));
         }
+        for span in master_line(routing.master()).spans {
+            line.push_span(span);
+        }
+        f.render_widget(Paragraph::new(line.clone()), centred_on(crossfader_area, line.width() as u16));
         let strips = strip_areas(strips_area, channels);
         for (i, (ch, strip_area)) in channels.iter().zip(strips.iter()).enumerate() {
             let control = (i == selected_channel).then_some(selected_control);
@@ -1792,6 +1832,11 @@ fn toggle_broadcast(broadcast: &mut Option<Broadcast>, routing: &Mutex<Routing>,
 }
 
 /// Starts recording the mix, or stops and says where it went.
+/// Set by a controller's Record button (on the MIDI thread, see
+/// `crate::dispatch`), for the next frame to start or stop recording the
+/// mix, as `R` does.
+pub static RECORD_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn toggle_mix_recording(recording: &mut Option<MixRecording>, routing: &Mutex<Routing>, status: &mut Option<(String, Instant)>) {
     let msg = match recording.take() {
         Some(rec) => match rec.stop() {
@@ -1940,6 +1985,75 @@ fn crossfader_line(x: f32) -> Line<'static> {
         Span::styled(" odd decks A ", Style::new().fg(DIM)),
         Span::styled(track, Style::new().fg(Color::White)),
         Span::styled(" B even decks", Style::new().fg(DIM)),
+    ])
+}
+
+/// How long the master volume has to stay put before it's saved, so a
+/// fader moving doesn't write the settings file at every step.
+const MASTER_SAVE_AFTER: Duration = Duration::from_secs(1);
+
+/// Saves the master volume (`Settings.mixer_master_volume`) once it's
+/// settled, and on the way out whatever it was left at.
+struct MasterSaver {
+    saved: f32,
+    pending: f32,
+    since: Option<Instant>,
+    save: fn(f32),
+}
+
+impl MasterSaver {
+    fn new(saved: f32) -> Self {
+        Self::with(saved, save_master)
+    }
+
+    fn with(saved: f32, save: fn(f32)) -> Self {
+        Self { saved, pending: saved, since: None, save }
+    }
+
+    /// The master volume's `now` at `at`: saved when it's stayed the same
+    /// for [`MASTER_SAVE_AFTER`].
+    fn tend(&mut self, now: f32, at: Instant) {
+        if now != self.pending {
+            self.pending = now;
+            self.since = Some(at);
+        }
+        if self.since.is_some_and(|since| at.duration_since(since) >= MASTER_SAVE_AFTER) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        self.since = None;
+        if self.pending != self.saved {
+            // To two decimals: `0.47` in the file, not `0.47244096`.
+            (self.save)((self.pending * 100.0).round() / 100.0);
+            self.saved = self.pending;
+        }
+    }
+}
+
+impl Drop for MasterSaver {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+fn save_master(gain: f32) {
+    let mut settings = odj_core::memory::load_settings();
+    settings.mixer_master_volume = gain;
+    let _ = odj_core::memory::save_settings(&settings);
+}
+
+/// The master volume's bar and value, as the crossfader's line shows it.
+fn master_line(gain: f32) -> Line<'static> {
+    const WIDTH: usize = 12;
+    let filled = (gain.clamp(0.0, 1.0) * WIDTH as f32).round() as usize;
+    let color = if gain < 1.0 { AMBER } else { Color::White };
+    Line::from(vec![
+        Span::styled("master ", Style::new().fg(DIM)),
+        Span::styled("█".repeat(filled), Style::new().fg(color)),
+        Span::styled("░".repeat(WIDTH - filled), Style::new().fg(DIM)),
+        Span::styled(format!(" {:>3.0}%", gain * 100.0), Style::new().fg(color)),
     ])
 }
 
@@ -3142,6 +3256,36 @@ mod tests {
     }
 
     #[test]
+    fn the_master_volume_is_saved_once_it_settles_and_on_the_way_out() {
+        static SAVED: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+        fn record(gain: f32) {
+            SAVED.lock().unwrap().push(gain);
+        }
+        let saved = || SAVED.lock().unwrap().clone();
+        let t0 = Instant::now();
+        let mut saver = MasterSaver::with(1.0, record);
+        saver.tend(1.0, t0);
+        saver.tend(0.8, t0 + Duration::from_millis(100));
+        saver.tend(0.6, t0 + Duration::from_millis(200));
+        saver.tend(0.6, t0 + Duration::from_millis(900));
+        assert!(saved().is_empty(), "still moving");
+        saver.tend(0.6, t0 + Duration::from_millis(1300));
+        assert_eq!(saved(), [0.6]);
+        saver.tend(0.6, t0 + Duration::from_millis(5000));
+        assert_eq!(saved(), [0.6], "once");
+        saver.tend(0.472_440_96, t0 + Duration::from_millis(5100));
+        drop(saver);
+        assert_eq!(saved(), [0.6, 0.47], "quitting while it settles, to two decimals");
+    }
+
+    #[test]
+    fn the_master_line_shows_the_volume() {
+        let text = |gain| master_line(gain).spans.iter().map(|s| s.content.to_string()).collect::<String>();
+        assert_eq!(text(1.0), format!("master {} 100%", "█".repeat(12)));
+        assert_eq!(text(0.5), format!("master {}{}  50%", "█".repeat(6), "░".repeat(6)));
+    }
+
+    #[test]
     fn build_controller_mapping_rows_lists_every_channels_params_plus_saved_phantoms() {
         let channels = build_channels(&[], &[entry("odj-deck-1", "Deck 1")]);
         let rows = build_channel_rows(&channels, &Routing::default(), &Targets::default());
@@ -3152,13 +3296,14 @@ mod tests {
         let saved = HashMap::from([(deck_low.clone(), cc(7)), (gone_volume.clone(), cc(9)), (midi::CROSSFADER.to_string(), cc(0))]);
 
         let mapping = build_controller_mapping_rows(&rows, &saved);
-        assert_eq!(mapping.len(), 13, "the crossfader, and 6 params each for Deck 1 and the phantom Deck 2");
+        assert_eq!(mapping.len(), 14, "the crossfader, the master, and 6 params each for Deck 1 and the phantom Deck 2");
         assert_eq!(mapping[0].label, "Crossfader");
         assert_eq!(mapping[0].cc, Some(cc(0)));
-        assert_eq!(mapping[1].label, "Deck 1 Trim", "strip order, top to bottom");
+        assert_eq!(mapping[1].label, "Master volume");
+        assert_eq!(mapping[2].label, "Deck 1 Trim", "strip order, top to bottom");
         assert!(mapping.iter().any(|r| r.label == "Deck 1 Low" && r.target == deck_low && r.cc == Some(cc(7))));
         assert!(mapping.iter().any(|r| r.label == "Deck 2 Volume" && r.target == gone_volume && r.cc == Some(cc(9))));
-        assert_eq!(mapping.iter().filter(|r| r.cc.is_none()).count(), 10);
+        assert_eq!(mapping.iter().filter(|r| r.cc.is_none()).count(), 11);
     }
 
     #[test]

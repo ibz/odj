@@ -214,10 +214,13 @@ mod tests {
         dir
     }
 
-    fn isolate(root: &Path) {
+    /// Points `XDG_DATA_HOME` at `root` for as long as the guard's held.
+    fn isolate(root: &Path) -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::test_env::lock();
         unsafe {
             std::env::set_var("XDG_DATA_HOME", root);
         }
+        guard
     }
 
     #[test]
@@ -225,7 +228,7 @@ mod tests {
         let root = temp_dir("refresh");
         let music = root.join("music");
         fs::create_dir_all(music.join("sub")).unwrap();
-        isolate(&root);
+        let _env = isolate(&root);
         write_wav(&music.join("sub/a.wav"), &[0.1, -0.1], 2, 44_100).unwrap();
 
         let mut index = LibraryIndex::load(&music);
@@ -243,7 +246,7 @@ mod tests {
         let root = temp_dir("unchanged");
         let music = root.join("music");
         fs::create_dir_all(&music).unwrap();
-        isolate(&root);
+        let _env = isolate(&root);
         write_wav(&music.join("a.wav"), &[0.1, -0.1], 2, 44_100).unwrap();
 
         let mut index = LibraryIndex::load(&music);
@@ -267,7 +270,7 @@ mod tests {
         let root = temp_dir("changed");
         let music = root.join("music");
         fs::create_dir_all(&music).unwrap();
-        isolate(&root);
+        let _env = isolate(&root);
         write_wav(&music.join("a.wav"), &[0.1, -0.1], 2, 44_100).unwrap();
 
         let mut index = LibraryIndex::load(&music);
@@ -289,7 +292,7 @@ mod tests {
         let root = temp_dir("removed");
         let music = root.join("music");
         fs::create_dir_all(&music).unwrap();
-        isolate(&root);
+        let _env = isolate(&root);
         write_wav(&music.join("a.wav"), &[0.1, -0.1], 2, 44_100).unwrap();
 
         let mut index = LibraryIndex::load(&music);
@@ -306,7 +309,7 @@ mod tests {
     fn find_is_none_for_an_unknown_id() {
         let root = temp_dir("unknown");
         fs::create_dir_all(&root).unwrap();
-        isolate(&root);
+        let _env = isolate(&root);
         let index = LibraryIndex::load(&root);
         assert_eq!(index.find(&root, "nope"), None);
     }
@@ -316,7 +319,7 @@ mod tests {
         let root = temp_dir("refresher");
         let music = root.join("music");
         fs::create_dir_all(&music).unwrap();
-        isolate(&root);
+        let _env = isolate(&root);
         write_wav(&music.join("a.wav"), &[0.1, -0.1], 2, 44_100).unwrap();
         let id = crate::track::decode(&music.join("a.wav")).unwrap().id;
 

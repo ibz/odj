@@ -63,7 +63,7 @@ impl Param {
     }
 
     /// The value for a MIDI knob at `t` (`0.0..=1.0`). A knob with a
-    /// centre detent sends 64 there, so 64 is neutral and each half of
+    /// centre detent sends 64 there, so 64 (and 63 and 65) is neutral and each half of
     /// the knob covers its own side of the range — the EQ's cut goes
     /// further than its boost, but the middle is still flat.
     pub fn knob_value(self, t: f32) -> f32 {
@@ -72,7 +72,30 @@ impl Param {
             return min + t * (max - min);
         }
         const MIDDLE: f32 = 64.0 / 127.0;
+        // A step either side of the middle is the middle too: a knob
+        // without a centre click (the Zero SL MkII's pots) can't easily
+        // be left on exactly 64.
+        if (t * 127.0 - 64.0).abs() <= 1.0 && self != Param::Trim {
+            return neutral;
+        }
         if t < MIDDLE { min + t / MIDDLE * (neutral - min) } else { neutral + (t - MIDDLE) / (1.0 - MIDDLE) * (max - neutral) }
+    }
+
+    /// Where a MIDI knob would be for `value`: the inverse of
+    /// [`knob_value`](Self::knob_value), so an endless encoder carries on
+    /// from the value as it is.
+    pub fn knob_position(self, value: f32) -> f32 {
+        let (min, neutral, max) = self.range();
+        if self == Param::Volume {
+            return ((value - min) / (max - min)).clamp(0.0, 1.0);
+        }
+        const MIDDLE: f32 = 64.0 / 127.0;
+        let t = if value < neutral {
+            (value - min) / (neutral - min) * MIDDLE
+        } else {
+            MIDDLE + (value - neutral) / (max - neutral) * (1.0 - MIDDLE)
+        };
+        t.clamp(0.0, 1.0)
     }
 }
 
@@ -175,6 +198,8 @@ pub(crate) struct MixedSource {
     rate: u32,
     /// The crossfader, `0.0` (left) to `1.0` (right) — see [`crossfade`].
     crossfader: f32,
+    /// The master volume, a gain on the whole mix: `1.0` leaves it as it is.
+    master: f32,
     /// The whole mix's level, as [`MixedInput::level`] is an input's.
     level: f32,
     /// Where the finished mix is copied, for a broadcast and for a
@@ -265,6 +290,7 @@ impl MixedSource {
             play_tracks: std::array::from_fn(|_| None),
             rate,
             crossfader: 0.5,
+            master: 1.0,
             level: 0.0,
             master_taps: Vec::new(),
             cue_on: false,
@@ -411,6 +437,10 @@ impl MixedSource {
         self.crossfader = x.clamp(0.0, 1.0);
     }
 
+    pub(crate) fn set_master(&mut self, gain: f32) {
+        self.master = gain.clamp(0.0, 1.0);
+    }
+
     /// Cues `key` on the headphones (`true`) or stops — `false` if it
     /// isn't mixed in.
     pub(crate) fn set_cue(&mut self, key: &DeviceKey, cue: bool) -> bool {
@@ -528,6 +558,11 @@ impl Source for MixedSource {
             let step = (frames as f64 * speed) as i64;
             self.playhead = (self.playhead as i64 + step).max(0) as u64;
         }
+        // The master volume: on what's heard, its level, and what's
+        // broadcast and recorded, as a mixer's master out.
+        if self.master != 1.0 {
+            out.iter_mut().for_each(|x| *x *= self.master);
+        }
         let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         self.level = decay_level(self.level, peak, frames, rate);
         for tap in &self.master_taps {
@@ -588,9 +623,16 @@ pub struct Routing {
     /// [`take_midi_touch`](Self::take_midi_touch)s it to move its own
     /// selection there, so turning a knob also highlights what it moved.
     midi_touch: Option<(DeviceKey, Param)>,
+    /// Each input's parameter a MIDI knob last changed, and when (on the
+    /// `odj_core::link::now` clock), for a controller's display.
+    midi_touched: HashMap<DeviceKey, (Param, f64)>,
+    /// When a MIDI fader last changed the master volume, likewise.
+    master_touched: Option<f64>,
     /// The crossfader, kept here too so an output opened later starts
     /// with it where it is.
     crossfader: f32,
+    /// The master volume, the same way (see [`MixedSource::set_master`]).
+    master: f32,
     /// Handed to the main output whenever it's opened — see [`MasterTap`].
     master_tap: MasterTap,
     /// The same, for a recording of the mix: separate, so recording and
@@ -619,7 +661,10 @@ impl Routing {
             socket_listener: None,
             buffer_frames,
             midi_touch: None,
+            midi_touched: HashMap::new(),
+            master_touched: None,
             crossfader: 0.5,
+            master: 1.0,
             master_tap: Arc::new(Mutex::new(None)),
             record_tap: Arc::new(Mutex::new(None)),
             cued: HashSet::new(),
@@ -648,6 +693,19 @@ impl Routing {
         self.crossfader = x.clamp(0.0, 1.0);
         for o in self.outputs.values() {
             o.mixed.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(self.crossfader);
+        }
+    }
+
+    /// The master volume, a gain from `0.0` (silent) to `1.0` (the mix as
+    /// it is), on every output.
+    pub fn master(&self) -> f32 {
+        self.master
+    }
+
+    pub fn set_master(&mut self, gain: f32) {
+        self.master = gain.clamp(0.0, 1.0);
+        for o in self.outputs.values() {
+            o.mixed.lock().unwrap_or_else(|e| e.into_inner()).set_master(self.master);
         }
     }
 
@@ -722,6 +780,22 @@ impl Routing {
     /// [`midi_touch`](Self::midi_touch)'s field doc comment.
     pub fn note_midi_touch(&mut self, input: &DeviceKey, param: Param) {
         self.midi_touch = Some((input.clone(), param));
+        self.midi_touched.insert(input.clone(), (param, odj_core::link::now()));
+    }
+
+    /// The parameter of `input` a MIDI knob last changed, and when.
+    pub fn midi_touched(&self, input: &DeviceKey) -> Option<(Param, f64)> {
+        self.midi_touched.get(input).copied()
+    }
+
+    /// Records that a MIDI fader just changed the master volume.
+    pub fn note_master_touch(&mut self) {
+        self.master_touched = Some(odj_core::link::now());
+    }
+
+    /// When a MIDI fader last changed the master volume.
+    pub fn master_touched(&self) -> Option<f64> {
+        self.master_touched
     }
 
     /// The most recent [`note_midi_touch`](Self::note_midi_touch) since
@@ -862,6 +936,7 @@ impl Routing {
             let rate = out.sample_rate();
             let mut source = MixedSource::new(rate);
             source.set_crossfader(self.crossfader);
+            source.set_master(self.master);
             if self.main_output.as_ref() == Some(output) {
                 source.master_taps = vec![self.master_tap.clone(), self.record_tap.clone()];
                 let card = &cards[choice.card];
@@ -1114,6 +1189,16 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn knob_position_undoes_knob_value() {
+        for param in Param::ALL {
+            for t in [0.0, 0.2, 64.0 / 127.0, 0.8, 1.0] {
+                let back = param.knob_position(param.knob_value(t));
+                assert!((back - t).abs() < 1e-4, "{param:?} at {t}: {back}");
+            }
+        }
+    }
+
     const RATE: u32 = 48_000;
 
     fn key(name: &str) -> DeviceKey {
@@ -1178,6 +1263,21 @@ mod tests {
         assert!((mix(0.0) - 1.25).abs() < 1e-4, "left: deck 1 and the card: {}", mix(0.0));
         assert!((mix(1.0) - 0.75).abs() < 1e-4, "right: deck 2 and the card: {}", mix(1.0));
         assert!((mix(0.25) - 1.5).abs() < 1e-4, "a quarter: deck 2 at half: {}", mix(0.25));
+    }
+
+    #[test]
+    fn the_master_volume_turns_the_whole_mix_down_but_not_the_headphones() {
+        let mut mixed = MixedSource::new(RATE);
+        mixed.cue_on = true;
+        let (mut p, c) = input(8);
+        p.push_slice(&[1.0, 1.0]);
+        mixed.insert(key("odj-deck-1"), c, RATE);
+        mixed.set_cue(&key("odj-deck-1"), true);
+        mixed.set_master(0.5);
+        let mut out = [0.0f32; 2];
+        mixed.render(&mut out, 0.0);
+        assert!((out[0] - 0.5).abs() < 1e-4, "{}", out[0]);
+        assert!((mixed.cue().unwrap()[0] - 1.0).abs() < 1e-4, "the cue's before it");
     }
 
     #[test]

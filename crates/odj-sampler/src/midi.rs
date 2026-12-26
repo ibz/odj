@@ -38,9 +38,57 @@ pub fn save(config: &PadConfig) -> std::io::Result<()> {
     save_settings(&settings)
 }
 
+/// The device the pads are on (see [`follow_device`]), and which sampler
+/// pad each pad's press played, for [`passes`].
+static GATE: Mutex<(Option<String>, [Option<usize>; PADS])> = Mutex::new((None, [None; PADS]));
+
+/// Tells the pad handler which device the pads are on now: on a
+/// controller whose pads are a deck's or the sampler's by the deck's pad
+/// mode, such as the Zero SL, it plays them only while their deck's in
+/// Sampler mode (see `midi_profiles::sampler_pad_deck`).
+pub fn follow_device(device: Option<&str>) {
+    let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    if gate.0.as_deref() != device {
+        gate.0 = device.map(str::to_string);
+    }
+}
+
+/// Which sampler pad a press (`down`) or release of `pad` plays, if
+/// any: `pad` itself for a pad with no deck (`sampler_page` `None`); for
+/// a deck's, a press only while the deck's in Sampler mode — `pad` on its
+/// first page (`Some(Some(0))`), [`SAMPLER_PAGE_PADS`] on on its second
+/// — and a release that of the press that went (`played`, kept up to
+/// date), whatever page the deck's on now.
+///
+/// [`SAMPLER_PAGE_PADS`]: midi_profiles::SAMPLER_PAGE_PADS
+fn passes(pad: usize, sampler_page: Option<Option<u8>>, down: bool, played: &mut Option<usize>) -> Option<usize> {
+    let Some(page) = sampler_page else { return Some(pad) };
+    if down {
+        *played = page.map(|p| pad + midi_profiles::SAMPLER_PAGE_PADS * usize::from(p)).filter(|&n| n < PADS);
+        *played
+    } else {
+        played.take()
+    }
+}
+
+/// Which page deck `deck`'s pads are on in Sampler mode, if they're in it.
+fn sampler_page(deck: u8) -> Option<u8> {
+    (0..2).find(|&page| odj_core::control::any_running(&midi_profiles::sampler_pads_role(deck, page)))
+}
+
 /// A pad press is exactly a key press on that pad.
 fn handler(sampler: Arc<Mutex<Sampler>>) -> PadHandler {
     Arc::new(move |pad, down| {
+        let pad = {
+            let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+            let deck = gate.0.as_deref().and_then(|d| midi_profiles::sampler_pad_deck(d, pad));
+            let page = deck.map(|n| if down { sampler_page(n) } else { None });
+            let Some(played) = gate.1.get_mut(pad) else { return };
+            match passes(pad, page, down, played) {
+                Some(target) => target,
+                None => return,
+            }
+        };
         let mut sampler = sampler.lock().unwrap_or_else(|e| e.into_inner());
         if down {
             sampler.press(pad);
@@ -125,6 +173,19 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
         result
+    }
+
+    #[test]
+    fn a_decks_pads_play_only_in_sampler_mode() {
+        let mut played = None;
+        assert_eq!(passes(9, None, true, &mut played), Some(9), "no deck: always");
+        assert_eq!(passes(2, Some(None), true, &mut played), None, "the deck's not in Sampler mode");
+        assert_eq!(passes(2, Some(None), false, &mut played), None, "nor its release");
+        assert_eq!(passes(2, Some(Some(0)), true, &mut played), Some(2));
+        assert_eq!(passes(2, Some(None), false, &mut played), Some(2), "released after the deck left Sampler mode: still let go");
+        assert_eq!(passes(5, Some(Some(1)), true, &mut played), Some(13), "the second page: 8 on");
+        assert_eq!(passes(5, Some(Some(0)), false, &mut played), Some(13), "released on the other page: the one pressed");
+        assert_eq!(played, None);
     }
 
     #[test]

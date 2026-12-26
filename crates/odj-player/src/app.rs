@@ -558,6 +558,9 @@ impl CratesTab {
     }
 }
 
+/// The `odj_core::control` role a deck holds while it's browsing.
+pub const BROWSING: &str = "browsing";
+
 pub struct App {
     pub deck: Arc<Mutex<Deck>>,
     pub browser: Browser,
@@ -585,6 +588,13 @@ pub struct App {
     /// `PadMidi::connection`), or the port of the device it fell back to —
     /// so it's only tried again once that changes, or a control's learned.
     transport_tried: String,
+    /// Held while one of the browse screens is open, for other decks to
+    /// see (`odj_core::control`'s [`BROWSING`]): a controller's shared
+    /// button then works the browser rather than the decks.
+    browsing_marker: Option<odj_core::control::Control>,
+    /// Held while the deck's pads are odj-sampler's (see
+    /// `midi_profiles::sampler_pads_role`).
+    sampler_pads_marker: Option<(u8, odj_core::control::Control)>,
     /// The device with deck controls learned for this deck that's plugged
     /// in, and its port, when the pads have no device: looked for once a
     /// second (see [`Self::controls_device`]).
@@ -654,6 +664,8 @@ impl App {
             deck_number: None,
             transport: None,
             transport_tried: String::new(),
+            browsing_marker: None,
+            sampler_pads_marker: None,
             controls_device: (std::time::Instant::now() - std::time::Duration::from_secs(1), None),
             deck_controls: None,
             deck_learn: None,
@@ -1522,6 +1534,7 @@ impl App {
         };
         if let Some(transport) = &mut self.transport {
             transport.show(&snap, guide);
+            transport.show_display(&snap, guide);
         }
     }
 
@@ -1567,6 +1580,8 @@ impl App {
         match (browse, self.is_browsing()) {
             (Browse::Load, false) => press(self, KeyCode::Tab),
             (Browse::Load | Browse::OtherLoad, true) => self.close_browsing(),
+            (Browse::Turn(_), false) => press(self, KeyCode::Tab),
+            (Browse::Back, true) => press(self, KeyCode::Esc),
             (Browse::Push, true) => press(self, KeyCode::Enter),
             (Browse::ShiftPush, true) => press(self, KeyCode::Tab),
             (Browse::ShiftScroll(steps), true) => {
@@ -1580,7 +1595,7 @@ impl App {
                     self.handle_key(key);
                 }
             }
-            (Browse::Scroll(steps), true) => {
+            (Browse::Scroll(steps) | Browse::Turn(steps), true) => {
                 let code = if steps < 0 { KeyCode::Up } else { KeyCode::Down };
                 for _ in 0..steps.unsigned_abs() {
                     press(self, code);
@@ -1604,11 +1619,44 @@ impl App {
         }
     }
 
+    /// Marks this deck as browsing, or not, as its browse screens are.
+    fn mark_browsing(&mut self) {
+        if !self.is_browsing() {
+            self.browsing_marker = None;
+        } else if self.browsing_marker.is_none() && self.deck_number.is_some() {
+            self.browsing_marker = odj_core::control::Control::open(BROWSING).ok();
+        }
+    }
+
+    /// Holds the sampler pads marker while the deck's pads are in Sampler
+    /// mode, so odj-sampler plays them.
+    fn mark_sampler_pads(&mut self) {
+        let (sampler, page) = {
+            let deck = self.deck();
+            (deck.pad_mode == odj_core::midi_profiles::PadMode::Sampler, deck.pad_page.min(1))
+        };
+        match self.deck_number {
+            Some(n) if sampler => {
+                if self.sampler_pads_marker.as_ref().is_none_or(|(p, _)| *p != page) {
+                    self.sampler_pads_marker = None;
+                    self.sampler_pads_marker = odj_core::control::Control::open(
+                        &odj_core::midi_profiles::sampler_pads_role(n, page),
+                    )
+                    .ok()
+                    .map(|marker| (page, marker));
+                }
+            }
+            _ => self.sampler_pads_marker = None,
+        }
+    }
+
     pub fn tick(&mut self) {
         if self.deck_number.is_some() {
             self.midi.watch(false);
         }
         self.take_midi_status();
+        self.mark_browsing();
+        self.mark_sampler_pads();
         self.update_transport();
         self.finish_loading();
         self.apply_holds();
@@ -2761,6 +2809,22 @@ mod tests {
         assert!(!app.is_browsing(), "the other deck's Load closes it, filter or not");
         app.controller_browse(Browse::OtherLoad);
         assert!(!app.is_browsing(), "and never opens it");
+    }
+
+    #[test]
+    fn turning_a_decks_own_browse_encoder_opens_the_browse_screen_and_rewind_backs_out() {
+        use crate::transport::Browse;
+        let mut app = app();
+        app.controller_browse(Browse::Scroll(1));
+        assert!(!app.is_browsing(), "the shared browse encoder doesn't open it");
+        app.controller_browse(Browse::Turn(1));
+        assert!(app.is_browsing(), "its own does");
+        app.controller_browse(Browse::Turn(1));
+        assert!(app.is_browsing(), "and then moves through it");
+        app.controller_browse(Browse::Back);
+        assert!(!app.is_browsing(), "Rewind backs out");
+        app.controller_browse(Browse::Back);
+        assert!(!app.is_browsing());
     }
 
     #[test]

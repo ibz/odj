@@ -344,6 +344,9 @@ pub struct App {
     pub midi: PadMidi,
     /// The pads' controller's lights, if it has any.
     pad_lights: Option<crate::midi::PadLights>,
+    /// The pads' state for controllers' displays (see `main.rs`): none in
+    /// tests.
+    pub shared_pads: Option<odj_core::display::SamplerPads>,
     /// Gate pads held without key-release events, and when they time out.
     holds: [Option<Instant>; PADS],
     pub memory: MemoryUse,
@@ -389,6 +392,7 @@ impl App {
             output,
             midi,
             pad_lights: None,
+            shared_pads: None,
             holds: [None; PADS],
             memory: MemoryUse { process: None, system: system_memory() },
             memory_at: None,
@@ -1184,10 +1188,21 @@ impl App {
             self.memory_at = Some(now);
         }
         self.midi.watch(true);
+        crate::midi::follow_device(self.midi.connection().0);
         crate::midi::PadLights::follow(&mut self.pad_lights, self.midi.connection());
+        let snap = self.sampler.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
         if let Some(lights) = &mut self.pad_lights {
-            let snap = self.sampler.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
             lights.show(&snap);
+        }
+        // For a controller's display, in a deck's Sampler pad mode.
+        use odj_core::display::{PAD_EMPTY, PAD_LOADED, PAD_PLAYING};
+        let pads: String = snap
+            .pads
+            .iter()
+            .map(|p| if p.playing { PAD_PLAYING } else if p.loaded { PAD_LOADED } else { PAD_EMPTY })
+            .collect();
+        if let Some(shared) = &mut self.shared_pads {
+            shared.publish(&pads);
         }
     }
 

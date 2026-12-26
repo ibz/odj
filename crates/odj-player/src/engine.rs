@@ -10,6 +10,7 @@ use odj_core::grid::BeatGrid;
 use odj_core::key::Key;
 use odj_core::link::{self, Packet};
 use odj_core::memory::{Cue, MAX_MEMORIES, TrackMemory};
+use odj_core::midi_profiles::PadMode;
 use odj_core::track::Track;
 
 use crate::stretch::Stretcher;
@@ -214,6 +215,8 @@ pub struct Snapshot {
     pub roll: Option<f64>,
     pub loop_size: f64,
     pub sync: SyncView,
+    pub pad_mode: PadMode,
+    pub pad_page: u8,
 }
 
 /// Which memory point to call: always the nearest one in that direction,
@@ -295,6 +298,15 @@ pub struct Deck {
     pub jump_beats: f64,
     /// Size of the next beatloop, in beats.
     pub loop_size: f64,
+    /// What a controller's pads do, when it leaves that to odj (see
+    /// `midi_profiles::DeckControl::Pad`).
+    pub pad_mode: PadMode,
+    /// While a controller's Hot Cue button is held, its pads delete the
+    /// memory they'd call instead.
+    pub pad_delete: bool,
+    /// Which page of pads the pad mode's on: 0, or 1 for the second (pad
+    /// n is pad n+4 then).
+    pub pad_page: u8,
     synced: bool,
     link: LinkState,
     /// Following a master: the multiple of its tempo played, 1, 2 or ½.
@@ -358,6 +370,9 @@ impl Deck {
             roll: None,
             jump_beats: 4.0,
             loop_size: 4.0,
+            pad_mode: PadMode::default(),
+            pad_delete: false,
+            pad_page: 0,
             synced: false,
             link: LinkState::default(),
             sync_ratio: None,
@@ -417,6 +432,8 @@ impl Deck {
             ghost: self.roll.map(|r| r.ghost).or(self.slip.ghost),
             roll: self.roll.map(|r| r.beats),
             loop_size: self.loop_size,
+            pad_mode: self.pad_mode,
+            pad_page: self.pad_page,
             loop_beats: self.loop_beats(),
             sync: SyncView {
                 deck: self.link.deck,
@@ -1686,8 +1703,8 @@ impl Deck {
     }
 
     /// Sets the tempo fader outright, to `percent` (clamped to the range,
-    /// on its steps) — a controller's own tempo fader; false while
-    /// following a master's tempo.
+    /// on its steps); false while following a master's tempo.
+    #[cfg(test)]
     pub fn set_tempo(&mut self, percent: f64) -> bool {
         if self.follows().is_some() {
             return false;
@@ -1695,6 +1712,21 @@ impl Deck {
         let step = self.range.step();
         let max = self.range.percent();
         self.tempo = ((percent / step).round() * step).clamp(-max, max);
+        true
+    }
+
+    /// [`set_tempo`](Self::set_tempo), not on the range's steps: for a
+    /// controller fader finer than them — a 14-bit one, or one with a
+    /// fine fader beside it.
+    pub fn set_tempo_exact(&mut self, percent: f64) -> bool {
+        if self.follows().is_some() {
+            return false;
+        }
+        let max = self.range.percent();
+        // Within a 14-bit fader's step of the middle: none, so its centre
+        // is exactly the track's own tempo.
+        let percent = if percent.abs() <= max / 16383.0 { 0.0 } else { percent };
+        self.tempo = percent.clamp(-max, max);
         true
     }
 

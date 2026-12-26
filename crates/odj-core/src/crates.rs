@@ -469,6 +469,7 @@ mod tests {
 
     #[test]
     fn crates_root_is_fixed_under_the_data_dir() {
+        let _env = crate::test_env::lock();
         assert_eq!(crates_root(), crate::memory::data_dir().join("crates"));
     }
 
@@ -627,6 +628,7 @@ mod tests {
     fn list_crates_finds_and_sorts_them_skipping_non_crate_dirs() {
         let dir = std::env::temp_dir().join(format!("odj-crates-list-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let _env = crate::test_env::lock();
         unsafe {
             std::env::set_var("XDG_DATA_HOME", &dir);
         }

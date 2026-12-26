@@ -57,8 +57,10 @@ fn param_name(p: Param) -> &'static str {
     }
 }
 
-/// The crossfader's target key — the one target that isn't an input's.
+/// The crossfader's target key — a target that isn't an input's.
 pub const CROSSFADER: &str = "crossfader";
+/// The master volume's, likewise.
+pub const MASTER: &str = "master";
 
 /// What a controller's headphone cue button for deck `deck` dispatches:
 /// cue that deck, or stop.
@@ -96,22 +98,38 @@ pub fn built_in_knobs(name: &str) -> HashMap<String, (MidiKey, u32)> {
     let mut knobs: HashMap<String, (MidiKey, u32)> = midi_profiles::mixer_knobs(name)
         .into_iter()
         .map(|(deck, control, key)| {
-            let (param, version) = match control {
-                MixerControl::Volume => (Param::Volume, 1),
-                MixerControl::Low => (Param::Low, 1),
-                MixerControl::Mid => (Param::Mid, 1),
-                MixerControl::High => (Param::High, 1),
-                MixerControl::Trim => (Param::Trim, 2),
-                MixerControl::Filter => (Param::Filter, 2),
+            let version = match control {
+                MixerControl::Volume | MixerControl::Low | MixerControl::Mid | MixerControl::High => 1,
+                MixerControl::Trim | MixerControl::Filter => 2,
             };
-            let input = (odj_core::audio::deck_sink_name(deck), Route::Stereo(0, 1));
-            (target_key(&Target { input, param }), (key, version))
+            (deck_target(deck, control), (key, version))
         })
         .collect();
     if let Some(key) = midi_profiles::crossfader(name) {
         knobs.insert(CROSSFADER.to_string(), (key, 2));
     }
+    if let Some(key) = midi_profiles::sampler_volume(name) {
+        let input = (odj_core::audio::sampler_sink_name().to_string(), Route::Stereo(0, 1));
+        knobs.insert(target_key(&Target { input, param: Param::Volume }), (key, 3));
+    }
+    if let Some(key) = midi_profiles::master_volume(name) {
+        knobs.insert(MASTER.to_string(), (key, 3));
+    }
     knobs
+}
+
+/// The target of deck `deck`'s channel's `control`.
+fn deck_target(deck: u8, control: MixerControl) -> String {
+    let param = match control {
+        MixerControl::Volume => Param::Volume,
+        MixerControl::Low => Param::Low,
+        MixerControl::Mid => Param::Mid,
+        MixerControl::High => Param::High,
+        MixerControl::Trim => Param::Trim,
+        MixerControl::Filter => Param::Filter,
+    };
+    let input = (odj_core::audio::deck_sink_name(deck), Route::Stereo(0, 1));
+    target_key(&Target { input, param })
 }
 
 /// Gives controller `name` what's built in for it (see
@@ -134,7 +152,20 @@ pub fn seed_built_in(settings: &mut Settings, name: &str) -> bool {
         return false;
     }
     let mappings = settings.mixer_midi_controllers.entry(name.to_string()).or_default();
-    for (target, (key, version)) in built_in_knobs(name) {
+    let built_in = built_in_knobs(name);
+    // A built-in knob that moved since: moved along, unless the user has
+    // mapped it elsewhere.
+    for version in done + 1..=MIXER_PROFILE_VERSION {
+        for (deck, control, was) in midi_profiles::mixer_knobs_moved(name, version) {
+            let target = deck_target(deck, control);
+            if mappings.get(&target) == Some(&was)
+                && let Some(&(now, _)) = built_in.get(&target)
+            {
+                mappings.insert(target, now);
+            }
+        }
+    }
+    for (target, (key, version)) in built_in {
         if version > done && !mappings.contains_key(&target) && !mappings.values().any(|&k| k == key) {
             mappings.insert(target, key);
         }
@@ -213,47 +244,131 @@ impl Targets {
 /// sends the very next CC down it instead of dispatching that one.
 pub type Learning = Mutex<Option<mpsc::Sender<MidiKey>>>;
 
+/// The target a controller's Record button dispatches: start or stop
+/// recording the mix.
+pub const RECORD: &str = "record";
+/// The targets its display's page buttons dispatch.
+pub const PAGE_BACK: &str = "page:back";
+pub const PAGE_FORWARD: &str = "page:forward";
+
+/// How far one step of an endless encoder (see
+/// `odj_core::midi_profiles::relative_knobs`) moves its knob.
+const ENCODER_STEP: f32 = 1.0 / 127.0;
+
+/// What a knob or button does, shared by a controller's ports.
+type Dispatch = Arc<dyn Fn(&str, f32) + Send + Sync>;
+/// Where a target's knob is now, `0.0..=1.0`, if it's anywhere.
+type Current = Arc<dyn Fn(&str) -> Option<f32> + Send + Sync>;
+
+/// A controller's live connection: its own port, and the other port some
+/// of its controls are on, if it has one
+/// (`odj_core::midi_profiles::companion_port`).
+pub struct Connection {
+    _main: midir::MidiInputConnection<()>,
+    _companion: Option<midir::MidiInputConnection<()>>,
+}
+
 /// Opens `port_id` — controller `name`'s — calling `dispatch(target,
 /// value)` (`value` is `0.0..=1.0`, the Control Change's absolute
 /// position) for every CC bound in `targets`, except while [`learn`] is
-/// pending, when the next CC is captured for it instead; and
+/// pending, when the next CC is captured for it instead;
 /// `dispatch(cue_target(deck), 1.0)` for each press of one of its
-/// headphone cue buttons (`odj_core::midi_profiles::cue_buttons`).
+/// headphone cue buttons (`odj_core::midi_profiles::cue_buttons`), and
+/// `dispatch(RECORD, 1.0)` for its Record button. Its other port, if
+/// some of its controls are there, is opened alongside it, and so is
+/// whatever it needs to stay online (`odj_core::online`). An endless
+/// encoder's turn moves its knob on from `current(target)`.
 pub fn connect(
     port_id: &str,
     name: &str,
     targets: Arc<Targets>,
     learning: Arc<Learning>,
-    dispatch: impl Fn(&str, f32) + Send + 'static,
+    dispatch: impl Fn(&str, f32) + Send + Sync + 'static,
+    current: impl Fn(&str) -> Option<f32> + Send + Sync + 'static,
+) -> Option<Connection> {
+    let dispatch: Dispatch = Arc::new(dispatch);
+    let current: Current = Arc::new(current);
+    let main = listen(port_id, name, targets.clone(), learning.clone(), dispatch.clone(), current.clone())?;
+    let companion = odj_core::midi_profiles::companion_port(name).and_then(|other| {
+        let id = odj_core::midi::port_id_for(&other)?;
+        listen(&id, &other, targets, learning, dispatch, current)
+    });
+    Some(Connection { _main: main, _companion: companion })
+}
+
+fn listen(
+    port_id: &str,
+    name: &str,
+    targets: Arc<Targets>,
+    learning: Arc<Learning>,
+    dispatch: Dispatch,
+    current: Current,
 ) -> Option<midir::MidiInputConnection<()>> {
+    use odj_core::midi_profiles::{self, MessageKind};
     let mut input = midir::MidiInput::new("odj").ok()?;
-    input.ignore(midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex);
+    let mut online = odj_core::online::Online::open(name);
+    input.ignore(if online.is_some() {
+        midir::Ignore::ActiveSense | midir::Ignore::Time
+    } else {
+        midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex
+    });
     let port = input.find_port_by_id(port_id)?;
-    let cues = odj_core::midi_profiles::cue_buttons(name);
+    let cues = midi_profiles::cue_buttons(name);
+    let record = midi_profiles::record_button(name);
+    let pages = midi_profiles::page_buttons(name);
+    let encoders: HashSet<MidiKey> = midi_profiles::relative_knobs(name).into_iter().collect();
     input
         .connect(
             &port,
             "odj-mixer-in",
             move |_stamp, message, &mut ()| {
+                if let Some(online) = &mut online {
+                    online.heard(message);
+                }
                 let &[status, cc, value, ..] = message else { return };
-                if status & 0xF0 == 0x90 && value > 0 {
-                    let key = MidiKey::from_message(status, cc);
-                    if let Some(&(deck, _)) = cues.iter().find(|(_, k)| *k == key) {
+                let key = MidiKey::from_message(status, cc);
+                let kind = match status & 0xF0 {
+                    0x90 => MessageKind::Note,
+                    0xB0 => MessageKind::Cc,
+                    _ => return,
+                };
+                if let Some(&(deck, _, _)) = cues.iter().find(|&&(_, k, c)| k == kind && c == key) {
+                    if value > 0 {
                         dispatch(&cue_target(deck), 1.0);
                     }
                     return;
                 }
-                if status & 0xF0 != 0xB0 {
+                if kind == MessageKind::Cc && record == Some(key) {
+                    if value > 0 {
+                        dispatch(RECORD, 1.0);
+                    }
                     return;
                 }
-                let cc = MidiKey::from_message(status, cc);
+                if kind != MessageKind::Cc {
+                    return;
+                }
+                if let Some((back, forward)) = pages
+                    && (key == back || key == forward)
+                {
+                    if value == 0 {
+                        dispatch(if key == back { PAGE_BACK } else { PAGE_FORWARD }, 1.0);
+                    }
+                    return;
+                }
                 if let Some(tx) = learning.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = tx.send(cc);
+                    let _ = tx.send(key);
                     return;
                 }
-                if let Some(target) = targets.get(cc) {
-                    dispatch(&target, value as f32 / 127.0);
-                }
+                let Some(target) = targets.get(key) else { return };
+                let t = if encoders.contains(&key) {
+                    let Some(at) = current(&target) else { return };
+                    let v = f32::from(midi_profiles::sign_bit_to_twos_complement(value));
+                    let steps = if v < 64.0 { v } else { v - 128.0 };
+                    (at + steps * ENCODER_STEP).clamp(0.0, 1.0)
+                } else {
+                    value as f32 / 127.0
+                };
+                dispatch(&target, t);
             },
             (),
         )
@@ -412,6 +527,56 @@ mod tests {
         assert!(!knobs.contains_key("input:odj-deck-2#s0-1:gain"), "its knob is taken");
         assert!(knobs.contains_key(CROSSFADER));
         assert_eq!(settings.mixer_midi_profile_versions[INPULSE], MIXER_PROFILE_VERSION);
+    }
+
+    #[test]
+    fn the_zero_sl_is_seeded_with_its_eq_volume_trim_and_crossfader() {
+        let zero = "ZeRO MkII:ZeRO MkII MIDI 2";
+        let mut settings = Settings::default();
+        assert!(seed_built_in(&mut settings, zero));
+        let knobs = &settings.mixer_midi_controllers[zero];
+        assert_eq!(knobs.len(), 15, "6 per deck, the crossfader, the sampler and the master");
+        assert_eq!(knobs["input:odj-deck-2#s0-1:volume"], cc(20));
+        assert_eq!(knobs["input:odj-deck-1#s0-1:gain"], cc(58), "the third encoder");
+        assert_eq!(knobs[CROSSFADER], cc(66), "on its other port");
+        assert_eq!(knobs["input:odj-sampler#s0-1:volume"], cc(19), "deck 1's last fader");
+        assert_eq!(knobs[MASTER], cc(23), "deck 2's");
+    }
+
+    #[test]
+    fn a_zero_set_up_before_gets_its_eq_pots_as_low_mid_high() {
+        let zero = "ZeRO MkII:ZeRO MkII MIDI 2";
+        let (low, high) = ("input:odj-deck-2#s0-1:low", "input:odj-deck-2#s0-1:high");
+        let mut settings = Settings::default();
+        settings.mixer_midi_controllers.insert(
+            zero.to_string(),
+            HashMap::from([
+                (high.to_string(), cc(12)),
+                (low.to_string(), cc(14)),
+                ("input:odj-deck-1#s0-1:high".to_string(), cc(99)),
+                ("input:odj-deck-1#s0-1:low".to_string(), cc(10)),
+            ]),
+        );
+        settings.mixer_midi_profile_versions.insert(zero.to_string(), 3);
+        assert!(seed_built_in(&mut settings, zero));
+        let knobs = &settings.mixer_midi_controllers[zero];
+        assert_eq!((knobs[low], knobs[high]), (cc(12), cc(14)), "deck 2's swapped: Low on the first pot");
+        assert_eq!(knobs["input:odj-deck-1#s0-1:high"], cc(99), "mapped elsewhere by hand: kept");
+        assert_eq!(knobs["input:odj-deck-1#s0-1:low"], cc(8), "still where it was: moved");
+        assert!(!seed_built_in(&mut settings, zero), "once");
+    }
+
+    #[test]
+    fn a_zero_set_up_before_gets_the_sampler_and_master_faders_unless_taken() {
+        let zero = "ZeRO MkII:ZeRO MkII MIDI 2";
+        let mut settings = Settings::default();
+        settings.mixer_midi_controllers.insert(zero.to_string(), HashMap::from([("input:Mic#s0-1:volume".to_string(), cc(19))]));
+        settings.mixer_midi_profile_versions.insert(zero.to_string(), 2);
+        assert!(seed_built_in(&mut settings, zero));
+        let knobs = &settings.mixer_midi_controllers[zero];
+        assert_eq!(knobs[MASTER], cc(23));
+        assert!(!knobs.contains_key("input:odj-sampler#s0-1:volume"), "fader 4 was learned for the mic: kept");
+        assert_eq!(knobs["input:Mic#s0-1:volume"], cc(19));
     }
 
     #[test]

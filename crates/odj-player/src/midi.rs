@@ -20,7 +20,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use odj_core::memory::{MAX_MEMORIES, load_settings, save_settings};
-use odj_core::midi_profiles;
+use odj_core::midi_profiles::{self, PadMode};
 use odj_core::pad_midi::{PadConfig, PadHandler, PadMidi};
 
 use crate::engine::Deck;
@@ -65,6 +65,16 @@ fn handler(deck: Arc<Mutex<Deck>>, news: Sender<PadNews>) -> PadHandler {
         if !down {
             return;
         }
+        // On a controller whose pads change with odj's pad mode, they're
+        // memory pads only in Hot Cue mode (the others are `transport.rs`'s).
+        // While the Hot Cue button's held, they delete (`transport.rs`).
+        let deck_now = deck.lock().unwrap_or_else(|e| e.into_inner());
+        if deck_now.pad_mode != PadMode::HotCue || deck_now.pad_delete {
+            return;
+        }
+        // On the second page of pads, pad n is memory n+4.
+        let pad = pad + 4 * usize::from(deck_now.pad_page);
+        drop(deck_now);
         let news_of = |deck: &mut Deck| {
             if pad < deck.memory_count() {
                 let called = deck.call_memory_number(pad);

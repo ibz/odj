@@ -52,6 +52,7 @@ pub const LEARNABLE: &[Learnable] = &[
     Learnable { id: "sync", label: "Sync", control: DeckControl::Sync },
     Learnable { id: "sync_master", label: "Sync master", control: DeckControl::SyncMaster },
     Learnable { id: "tempo", label: "Tempo fader", control: DeckControl::Tempo },
+    Learnable { id: "tempo_fine", label: "Fine tempo fader", control: DeckControl::TempoFine },
     Learnable { id: "jog", label: "Jog wheel", control: DeckControl::Jog },
     Learnable { id: "jog_search", label: "Search (jog wheel with Shift)", control: DeckControl::JogSearch },
     Learnable { id: "loop", label: "Loop on / off", control: DeckControl::BeatLoop },

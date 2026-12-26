@@ -428,7 +428,9 @@ Trim, High, Mid, Low, Φ, the filter (low-pass turned left, high-pass right, off
 in the middle) and a vertical Volume fader. Under them, the crossfader:
 odd-numbered decks on its left, even ones on its right, anything else
 (the sampler, an input) never faded; `[`/`]` move it (`Shift`: ×4) and `\`
-centres it. A MIDI knob with a centre detent leaves EQ, Trim and Filter
+centres it. Beside it, the master volume: the whole mix as heard,
+broadcast and recorded, but not the headphone cue; `,`/`.` turn it down and
+up (`Shift`: ×4). It is kept between sessions, and is amber below 100%. A MIDI knob with a centre detent leaves EQ, Trim and Filter
 flat at its centre. `H` cues the selected channel on the headphones, or stops
 (a `CUE` badge over its fader shows it): what the headphones hear is the
 channel after its Trim, EQ and Filter but before its Volume and the

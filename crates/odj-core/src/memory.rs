@@ -318,6 +318,9 @@ pub struct Settings {
     pub mixer_buffer_frames: u32,
     /// Where odj-mixer broadcasts its mix. odj-mixer.
     pub mixer_broadcast: BroadcastSettings,
+    /// The master volume, `0.0` to `1.0` (the mix as it is), as it was
+    /// last left. odj-mixer.
+    pub mixer_master_volume: f32,
     /// Crates currently active, by directory name under
     /// `crate::crates::crates_root()` (see `Crate::slug`) — not a full
     /// path, so moving `$HOME` or syncing settings.json to a different
@@ -390,6 +393,7 @@ impl Default for Settings {
             mixer_output: None,
             mixer_buffer_frames: DEFAULT_MIXER_BUFFER_FRAMES,
             mixer_broadcast: BroadcastSettings::default(),
+            mixer_master_volume: 1.0,
             active_crates: Vec::new(),
             recent_tracks: Vec::new(),
         }
@@ -732,23 +736,24 @@ mod tests {
     }
 
     /// Points `XDG_DATA_HOME`/`HOME` at a fresh temp directory for the
-    /// span of one test — tests across the crate share this process's
-    /// environment, so each test needs its own directory rather than a
-    /// shared one two tests running in parallel could collide on.
-    fn isolate_home(tag: &str) -> PathBuf {
+    /// span of one test — for as long as the returned guard's held (see
+    /// `crate::test_env`), since tests across the crate share this
+    /// process's environment.
+    fn isolate_home(tag: &str) -> (PathBuf, std::sync::MutexGuard<'static, ()>) {
+        let guard = crate::test_env::lock();
         let root = std::env::temp_dir().join(format!("odj-xdg-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         unsafe {
             std::env::remove_var("XDG_DATA_HOME");
             std::env::set_var("HOME", &root);
         }
-        root
+        (root, guard)
     }
 
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn data_dir_falls_back_to_the_xdg_dotfolder_under_home() {
-        let root = isolate_home("linux");
+        let (root, _env) = isolate_home("linux");
         assert_eq!(data_dir(), root.join(".local/share/odj"));
         let _ = fs::remove_dir_all(&root);
     }
@@ -756,7 +761,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn data_dir_falls_back_to_application_support_on_macos() {
-        let root = isolate_home("macos");
+        let (root, _env) = isolate_home("macos");
         assert_eq!(data_dir(), root.join("Library/Application Support/odj"));
         let _ = fs::remove_dir_all(&root);
     }
@@ -1042,6 +1047,7 @@ mod tests {
     fn load_always_resolves_the_global_tracks_dir_regardless_of_active_crates() {
         let dir = std::env::temp_dir().join(format!("odj-memory-crate-load-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let _env = crate::test_env::lock();
         unsafe {
             std::env::set_var("XDG_DATA_HOME", &dir);
             std::env::set_var("XDG_CONFIG_HOME", &dir);

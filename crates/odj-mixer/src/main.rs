@@ -12,6 +12,7 @@
 //! one's chosen.
 
 mod devices;
+mod display;
 mod log;
 mod meters;
 mod midi;
@@ -150,6 +151,7 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
 
     let mut settings = odj_core::memory::load_settings();
     let routing: Arc<Mutex<Routing>> = Arc::new(Mutex::new(Routing::new(settings.mixer_buffer_frames)));
+    routing.lock().unwrap_or_else(|e| e.into_inner()).set_master(settings.mixer_master_volume);
     if let Some(listener) = &socket_listener {
         routing.lock().unwrap_or_else(|e| e.into_inner()).set_socket_listener(listener.clone());
     }
@@ -257,9 +259,15 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
     let learning: Arc<Learning> = Arc::new(Mutex::new(None));
     let midi_conn = midi_port.as_deref().and_then(|id| {
         let routing = routing.clone();
-        midi::connect(id, controller.as_deref().unwrap_or_default(), targets.clone(), learning.clone(), move |target, t| {
-            dispatch(target, t, &routing);
-        })
+        let current_routing = routing.clone();
+        midi::connect(
+            id,
+            controller.as_deref().unwrap_or_default(),
+            targets.clone(),
+            learning.clone(),
+            move |target, t| dispatch(target, t, &routing),
+            move |target| current(target, &current_routing),
+        )
     });
 
     // Only a controller with nothing mapped on it yet gets the startup
@@ -311,8 +319,23 @@ pub(crate) fn dispatch(target: &str, t: f32, routing: &Mutex<Routing>) {
         routing.set_cued(&key, !cued);
         return;
     }
+    if target == midi::PAGE_BACK || target == midi::PAGE_FORWARD {
+        let step = if target == midi::PAGE_BACK { -1 } else { 1 };
+        display::PAGE_STEPS.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    if target == midi::RECORD {
+        ui::RECORD_PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     if target == midi::CROSSFADER {
         routing.lock().unwrap_or_else(|e| e.into_inner()).set_crossfader(t);
+        return;
+    }
+    if target == midi::MASTER {
+        let mut routing = routing.lock().unwrap_or_else(|e| e.into_inner());
+        routing.set_master(routing::Param::Volume.knob_value(t));
+        routing.note_master_touch();
         return;
     }
     let Some(target) = midi::parse_target(target) else { return };
@@ -320,6 +343,18 @@ pub(crate) fn dispatch(target: &str, t: f32, routing: &Mutex<Routing>) {
     let mut routing = routing.lock().unwrap_or_else(|e| e.into_inner());
     routing.set_param(&target.input, target.param, value);
     routing.note_midi_touch(&target.input, target.param);
+}
+
+/// Where `target`'s knob is now (`0.0..=1.0`, see
+/// [`Param::knob_position`](routing::Param::knob_position)), if it's an
+/// input's parameter that's routed.
+pub(crate) fn current(target: &str, routing: &Mutex<Routing>) -> Option<f32> {
+    if target == midi::MASTER {
+        return Some(routing::Param::Volume.knob_position(routing.lock().unwrap_or_else(|e| e.into_inner()).master()));
+    }
+    let target = midi::parse_target(target)?;
+    let value = routing.lock().unwrap_or_else(|e| e.into_inner()).get_param(&target.input, target.param)?;
+    Some(target.param.knob_position(value))
 }
 
 #[cfg(test)]
@@ -343,6 +378,14 @@ mod tests {
         assert!(routing.lock().unwrap().is_cued(&deck));
         dispatch(&midi::cue_target(2), 1.0, &routing);
         assert!(!routing.lock().unwrap().is_cued(&deck));
+    }
+
+    #[test]
+    fn a_record_button_asks_the_screen_to_start_or_stop_recording() {
+        let routing = Mutex::new(Routing::default());
+        ui::RECORD_PRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
+        dispatch(midi::RECORD, 1.0, &routing);
+        assert!(ui::RECORD_PRESSED.swap(false, std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

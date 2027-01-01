@@ -1,6 +1,6 @@
 [package]
 name = "odj-librarian"
-description = "Keeps a synth's presets: an Arturia MicroFreak's, dumped to disk over MIDI"
+description = "Keeps synths' presets on disk: an Arturia MicroFreak's and an Elektron Model:Cycles' presets and projects, over MIDI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,4 +13,5 @@ odj-core.workspace = true
 anyhow.workspace = true
 midir.workspace = true
 ratatui.workspace = true
+serde_json.workspace = true
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

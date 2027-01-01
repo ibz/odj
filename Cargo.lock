@@ -1633,6 +1633,7 @@ dependencies = [
  "midir",
  "odj-core",
  "ratatui",
+ "serde_json",
  "zip",
 ]
 

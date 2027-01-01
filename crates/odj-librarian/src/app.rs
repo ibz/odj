@@ -42,6 +42,8 @@ pub enum Pending {
     /// With files on disk of presets with these names, `y` replaces them
     /// and `n` skips their presets.
     Download { slots: Vec<u16>, same_names: usize },
+    /// The file `path` from disk.
+    Delete(PathBuf),
 }
 
 impl Pending {
@@ -52,6 +54,7 @@ impl Pending {
             Pending::Upload { .. } => &[("y", "replace"), ("Esc", "cancel")],
             Pending::Download { same_names: 0, .. } => &[("y", "download"), ("Esc", "cancel")],
             Pending::Download { .. } => &[("y", "replace"), ("n", "skip"), ("Esc", "cancel")],
+            Pending::Delete(_) => &[("y", "delete"), ("Esc", "cancel")],
         }
     }
 }
@@ -87,6 +90,8 @@ pub struct App {
     /// A message for the footer, and since when: shown for [`STATUS_TIME`].
     status: Option<(String, Instant)>,
     pub quit: bool,
+    /// Set when one's just connected, for whoever shows this view.
+    pub just_connected: bool,
     commands: Sender<Command>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
@@ -117,6 +122,7 @@ impl App {
             confirm: None,
             status: None,
             quit: false,
+            just_connected: false,
             commands,
             events,
             cancel,
@@ -157,6 +163,7 @@ impl App {
                 self.set_status(format!("MicroFreak connected (firmware {firmware})"));
                 self.synth = Synth::Connected { firmware, listed: false };
                 self.slots.clear();
+                self.just_connected = true;
             }
             Event::Header(slot, header) => {
                 let slot = usize::from(slot);
@@ -281,6 +288,8 @@ impl App {
                 Pending::Download { slots, same_names } if yes => self.start_dump(slots, same_names > 0),
                 Pending::Download { slots, same_names } if no && same_names > 0 => self.skip_on_disk(slots),
                 Pending::Download { .. } => self.set_status("Not downloaded"),
+                Pending::Delete(path) if yes => self.delete_file(&path),
+                Pending::Delete(_) => self.set_status("Not deleted"),
             }
             return;
         }
@@ -308,6 +317,7 @@ impl App {
             KeyCode::Char('d') | KeyCode::Enter if self.focus == Pane::Synth => self.dump_selected(),
             KeyCode::Char('D') if self.focus == Pane::Synth => self.dump_all(),
             KeyCode::Char('u') | KeyCode::Enter if self.focus == Pane::Disk => self.upload(),
+            KeyCode::Char('x') | KeyCode::Delete if self.focus == Pane::Disk => self.delete(),
             _ => {}
         }
     }
@@ -331,6 +341,37 @@ impl App {
             }
             Synth::Absent | Synth::Waiting => {}
         }
+    }
+
+    /// Whether `x` would delete something now: for the footer.
+    pub fn can_delete(&self) -> bool {
+        self.focus == Pane::Disk && !self.busy() && self.disk_selected < self.disk.len()
+    }
+
+    /// x: asks, then deletes the selected file from disk.
+    fn delete(&mut self) {
+        if self.busy() {
+            self.set_status("Wait for the MicroFreak to finish");
+            return;
+        }
+        let Some(entry) = self.disk.get(self.disk_selected) else { return };
+        // The preset's name, unless the file's says it.
+        let stem = entry.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let preset = match &entry.info {
+            Ok(info) if stem != crate::library::file_stem(&info.name) => format!(" (the preset {})", info.name),
+            _ => String::new(),
+        };
+        let question = format!("Delete {}{preset} from disk?", entry.file_name());
+        self.confirm = Some((Pending::Delete(entry.path.clone()), question));
+    }
+
+    fn delete_file(&mut self, path: &std::path::Path) {
+        let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match std::fs::remove_file(path) {
+            Ok(()) => self.set_status(format!("Deleted {file} from disk")),
+            Err(e) => self.set_status(format!("Couldn't delete {file}: {e}")),
+        }
+        self.rescan();
     }
 
     fn busy(&self) -> bool {
@@ -677,5 +718,37 @@ pub mod tests {
         assert_eq!(h.app.synth, Synth::Absent);
         assert!(h.app.slots.is_empty() && h.app.dumping.is_none());
         assert_eq!(h.app.status(), Some("MicroFreak unplugged — download stopped"));
+    }
+
+    #[test]
+    fn x_deletes_the_selected_file_from_disk_once_asked() {
+        let dir = std::env::temp_dir().join(format!("odj-librarian-test-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::library::save(&dir, &crate::microfreak::tests::preset("Acid", 3)).unwrap();
+        crate::library::save(&dir, &crate::microfreak::tests::preset("Bass", 3)).unwrap();
+        std::fs::rename(dir.join("Bass.mfp"), dir.join("old.mfp")).unwrap();
+        let mut h = harness(dir.clone());
+        connect(&mut h, &[("Empty", 0, true)]);
+        press(&mut h.app, KeyCode::Char('x'));
+        assert!(h.app.confirm.is_none(), "not on the MicroFreak side");
+
+        press(&mut h.app, KeyCode::Tab);
+        h.app.clear_status();
+        assert!(crate::ui::tests::footer(&h.app).contains("x delete"));
+        press(&mut h.app, KeyCode::Char('x'));
+        assert_eq!(h.app.confirm.as_ref().unwrap().1, "Delete Acid.mfp from disk?");
+        press(&mut h.app, KeyCode::Esc);
+        assert!(dir.join("Acid.mfp").exists());
+        assert_eq!(h.app.status(), Some("Not deleted"));
+
+        press(&mut h.app, KeyCode::Down);
+        press(&mut h.app, KeyCode::Delete);
+        assert_eq!(h.app.confirm.as_ref().unwrap().1, "Delete old.mfp (the preset Bass) from disk?");
+        press(&mut h.app, KeyCode::Char('y'));
+        assert!(!dir.join("old.mfp").exists());
+        assert_eq!(h.app.disk.len(), 1);
+        assert_eq!(h.app.disk_selected, 0);
+        assert!(h.commands.try_iter().all(|c| !matches!(c, Command::Upload { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

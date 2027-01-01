@@ -16,8 +16,9 @@ now mixed and MIDI-mappable in software, no cables to run.
   and mixes them in, plus any sound-card input — a turntable, synth, drum
   machine or mic — with MIDI-mappable Volume, Trim, 3-band EQ and
   Filter, and a crossfader.
-- **odj-librarian**, which keeps a synth's presets on disk: for now, an
-  Arturia MicroFreak's, downloaded and uploaded over USB.
+- **odj-librarian**, which keeps synths' presets on disk: an Arturia
+  MicroFreak's, and an Elektron Model:Cycles' presets and projects,
+  downloaded and uploaded over USB.
 
 ### Features
 
@@ -635,7 +636,14 @@ for one that's already gone.
 cargo run --release -p odj-librarian
 ```
 
-Keeps an Arturia MicroFreak's presets on disk, in
+Keeps synths' presets on disk: an Arturia MicroFreak's, and an Elektron
+Model:Cycles' (see [below](#elektron-modelcycles)). One shows at a time —
+the one plugged in last — with the other named on the line at the top, a
+dot saying whether it's connected; `F2` switches.
+
+### Arturia MicroFreak
+
+Keeps the MicroFreak's presets in
 `~/.local/share/odj/presets/microfreak/` (next to the crates, in
 `~/.local/share/odj/crates/`). On the left, the presets there;
 on the right, the MicroFreak's 512 — or, until one's plugged in over USB, a
@@ -674,6 +682,11 @@ slot is read back afterwards, and the footer says if that doesn't match what
 was written. A name with characters the MicroFreak can't show gets `.` in
 their place.
 
+On the disk side, `x` (or `Delete`) deletes the selected file, after asking
+(`y` deletes, `Esc` doesn't); it needn't be connected. The MicroFreak itself
+can't delete: its 512 slots always hold a preset, so one is only ever
+replaced.
+
 The footer under the two panes shows the keys for the side in use, as in the
 other apps: what `Enter` does there highlighted on the left, `Ctrl+C` on the
 right. `Tab` (or `←`/`→`) switches sides, `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`
@@ -683,6 +696,61 @@ quits.
 It needs firmware 5. The protocol isn't documented by Arturia; odj-librarian
 follows [Elektroid](https://github.com/dagargo/elektroid)'s
 reverse-engineered one.
+
+### Elektron Model:Cycles
+
+Mirrors the Model:Cycles in `~/.local/share/odj/presets/model-cycles/`:
+`presets/` holds its preset folders just as they are on the Cycles, each
+preset `<name>.mcpst`; `projects/` its projects, `<slot> <name>.mcprj`
+(`007 JAM.mcprj`). Both are packages as Elektroid makes them — a zip of a
+`manifest.json` and the preset or project — so they go back and forth
+between the two. A package is written the same way each time, so an
+unchanged preset is an unchanged file under git.
+
+Both sides show the same place: at the top, the Cycles' presets and its
+projects; then a folder on the Cycles on the right, and on the left the
+folder on disk that mirrors it. `Enter` (or `→`) on a folder, on either
+side, opens it on both; `←` (or `Backspace`) goes back up. The projects
+folder lists all 128 slots, empty ones as `—`.
+
+On the Cycles side, `Enter` (or `d`) downloads the selected preset or
+project to its file in the mirror — asking first if that file is there
+already (`y` replaces it, if what's on the Cycles differs). `D` downloads
+everything where you are, and in the folders in it: at the top, every preset
+and project. It asks what to do with files on disk that hold something
+else: `y` replaces them, `n` keeps them (the footer counts them after), `Esc`
+downloads nothing. A file that already holds just what's on the Cycles is
+left alone. A project renamed on the Cycles has its old file (same slot,
+old name) replaced by the new one. `Esc` stops a download after the one
+it's on. If the Cycles goes away midway (unplugged, or a flaky USB
+connection), the download waits, and carries on from where it was once the
+Cycles is back, without fetching again what it already saved; `Esc` stops
+it while it waits. An upload never carries on by itself.
+
+On the disk side, `Enter` (or `u`) uploads the selected file: a preset into
+the folder you're in on the Cycles (made if it isn't there) under the name
+in its package; a project into the slot selected on the Cycles side (`▶`
+marks it, and the footer names it). Replacing a preset or project asks
+first, and what's replaced is saved to disk before — in the mirror's folder
+under its name, or `<name> (2)` and so on if that's taken by something
+else; nothing on disk is overwritten for it, and nothing's saved if it's on
+disk already. It's read back after writing, and the footer says if that
+doesn't match.
+
+`x` (or `Delete`) deletes what's selected on either side, after asking (`y`
+deletes, `Esc` doesn't). On the Cycles side, a preset, a project (emptying its
+slot), or a folder with everything in it — each saved to disk first, the same
+way as for an upload, unless it's on disk already. On the disk side, a file,
+or a folder with everything in it; `presets/` and `projects/` themselves stay.
+If the Cycles goes away midway through deleting a folder, some of it may be
+left: what's gone is on disk.
+
+Only presets you've saved to the +Drive show up: the factory presets are
+part of the Cycles' firmware, and it doesn't list them or let them be
+copied off (Elektron Transfer can't either). Presets and projects only: the
+Cycles' samples, and moving or renaming on it, are left to Elektroid or
+Elektron Transfer. The protocol is
+Elektron's, undocumented; odj-librarian follows Elektroid's.
 
 ## odj
 

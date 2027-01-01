@@ -14,8 +14,14 @@ use crate::microfreak::{PRESETS, category_name};
 /// A preset's category, next to its name: set apart, but readable.
 const CATEGORY: Style = Style::new().fg(Color::Gray);
 
+#[cfg(test)]
 pub fn draw(f: &mut Frame, app: &App) {
-    let [panes, footer] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+    draw_in(f, f.area(), app);
+}
+
+/// The MicroFreak's view, in `area`.
+pub fn draw_in(f: &mut Frame, area: Rect, app: &App) {
+    let [panes, footer] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
     let [left, right] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(panes);
     draw_disk(f, left, app);
     draw_synth(f, right, app);
@@ -24,7 +30,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
 /// Each key bold, what it does dim — as odj-player's footer (its
 /// `hints_line`), which the other apps' footers follow.
-fn hints_line(parts: &[(&str, &str)]) -> Line<'static> {
+pub(crate) fn hints_line(parts: &[(&str, &str)]) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     for (i, (k, d)) in parts.iter().enumerate() {
         if i > 0 {
@@ -99,7 +105,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         if let Some(action) = enter {
             spans.extend(key_hint("Enter", &action, AMBER).spans);
         }
-        spans.extend(hints_line(others).spans);
+        let mut others = others.to_vec();
+        if app.can_delete() {
+            others.insert(0, ("x", "delete"));
+        }
+        spans.extend(hints_line(&others).spans);
         Line::from(spans)
     });
     let other_side = if app.focus == Pane::Disk { "MicroFreak" } else { "disk" };
@@ -131,7 +141,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// A progress bar `ratio` of the way, amber on dark gray.
-fn bar(ratio: f64) -> LineGauge<'static> {
+pub(crate) fn bar(ratio: f64) -> LineGauge<'static> {
     LineGauge::default()
         .ratio(ratio.clamp(0.0, 1.0))
         .label("")
@@ -142,7 +152,7 @@ fn bar(ratio: f64) -> LineGauge<'static> {
 }
 
 /// Draws a pane's box, amber while it has the keys: the area inside.
-fn pane(f: &mut Frame, area: Rect, title: String, focused: bool) -> Rect {
+pub(crate) fn pane(f: &mut Frame, area: Rect, title: String, focused: bool) -> Rect {
     let color = if focused { AMBER } else { DIM };
     let block = Block::bordered().title(Span::styled(title, Style::new().fg(color).bold())).border_style(Style::new().fg(color));
     let inner = block.inner(area);
@@ -151,7 +161,7 @@ fn pane(f: &mut Frame, area: Rect, title: String, focused: bool) -> Rect {
 }
 
 /// `$HOME` shown as `~`.
-fn tilde(path: &std::path::Path) -> String {
+pub(crate) fn tilde(path: &std::path::Path) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) => format!("~/{}", rest.display()),
@@ -159,7 +169,7 @@ fn tilde(path: &std::path::Path) -> String {
     }
 }
 
-fn draw_list(f: &mut Frame, area: Rect, items: Vec<ListItem>, selected: usize, focused: bool) {
+pub(crate) fn draw_list(f: &mut Frame, area: Rect, items: Vec<ListItem>, selected: usize, focused: bool) {
     let highlight = if focused { Style::new().fg(Color::Black).bg(AMBER) } else { Style::new().add_modifier(Modifier::REVERSED) };
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_stateful_widget(List::new(items).highlight_style(highlight), area, &mut state);
@@ -248,7 +258,7 @@ fn draw_listing(f: &mut Frame, area: Rect, read: usize) {
 }
 
 /// `lines` rows in the middle of `area`.
-fn middle(area: Rect, lines: u16) -> Rect {
+pub(crate) fn middle(area: Rect, lines: u16) -> Rect {
     let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(lines), Constraint::Fill(1)]).areas(area);
     mid
 }

@@ -63,7 +63,7 @@ pub fn list(dir: &Path) -> Vec<Entry> {
 
 /// A file name for a preset called `name`: as it is, but never empty or
 /// with a path separator in it.
-fn file_stem(name: &str) -> String {
+pub fn file_stem(name: &str) -> String {
     let stem: String = name.trim().chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).collect();
     if stem.is_empty() || stem.starts_with('.') { format!("Untitled{stem}") } else { stem }
 }

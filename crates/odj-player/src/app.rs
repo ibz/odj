@@ -560,6 +560,9 @@ impl CratesTab {
 
 /// The `odj_core::control` role a deck holds while it's browsing.
 pub const BROWSING: &str = "browsing";
+/// The `odj_core::control` role a deck holds while it's playing (see
+/// `DeckControl::PlayPauseAll`).
+pub const PLAYING: &str = "playing";
 
 pub struct App {
     pub deck: Arc<Mutex<Deck>>,
@@ -592,6 +595,9 @@ pub struct App {
     /// see (`odj_core::control`'s [`BROWSING`]): a controller's shared
     /// button then works the browser rather than the decks.
     browsing_marker: Option<odj_core::control::Control>,
+    /// Held while the deck plays ([`PLAYING`]): a controller's shared
+    /// Play button then pauses every deck rather than playing them.
+    playing_marker: Option<odj_core::control::Control>,
     /// Held while the deck's pads are odj-sampler's (see
     /// `midi_profiles::sampler_pads_role`).
     sampler_pads_marker: Option<(u8, odj_core::control::Control)>,
@@ -665,6 +671,7 @@ impl App {
             transport: None,
             transport_tried: String::new(),
             browsing_marker: None,
+            playing_marker: None,
             sampler_pads_marker: None,
             controls_device: (std::time::Instant::now() - std::time::Duration::from_secs(1), None),
             deck_controls: None,
@@ -1628,6 +1635,15 @@ impl App {
         }
     }
 
+    /// Marks this deck as playing, or not, as it is.
+    fn mark_playing(&mut self) {
+        if !self.deck().is_playing() {
+            self.playing_marker = None;
+        } else if self.playing_marker.is_none() && self.deck_number.is_some() {
+            self.playing_marker = odj_core::control::Control::open(PLAYING).ok();
+        }
+    }
+
     /// Holds the sampler pads marker while the deck's pads are in Sampler
     /// mode, so odj-sampler plays them.
     fn mark_sampler_pads(&mut self) {
@@ -1656,6 +1672,7 @@ impl App {
         }
         self.take_midi_status();
         self.mark_browsing();
+        self.mark_playing();
         self.mark_sampler_pads();
         self.update_transport();
         self.finish_loading();

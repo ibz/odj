@@ -3,10 +3,10 @@
 A DJ controller odj knows needs no setup: it's recognized by name as soon as
 it's plugged in. Each odj-player deck takes its own deck section of it,
 odj-mixer its channel strips, and odj-sampler its sampler pads. Its mappings
-are saved as if learned the first time it's used, so they show up in
-Settings and can be changed there like any other. What a later version of
-odj adds is given to it the next time it's seen, without touching any
-mapping changed since.
+show up in Settings and can be changed there like any learned one. Only
+what you change is saved: the rest always follows what the current
+version of odj has built in, and forgetting the controller in Settings
+takes it back to just that.
 
 Any other MIDI controller can still be used by learning its controls in
 Settings (see the [README](README.md)): in odj-player, the memory pads
@@ -19,6 +19,7 @@ Supported so far:
 
 - [Hercules DJControl Inpulse 500](#hercules-djcontrol-inpulse-500)
 - [Novation Zero SL MkII](#novation-zero-sl-mkii)
+- [M-VAVE SMC-PAD](#m-vave-smc-pad)
 
 ## Hercules DJControl Inpulse 500
 
@@ -317,3 +318,223 @@ tried. These haven't:
 - the beatmatch guide on the display;
 - the fine tempo fader, and the sampler and master faders;
 - the beat lights and the master level lights.
+
+## M-VAVE SMC-PAD
+
+16 RGB pads, eight endless knobs in two banks (Knob Bank switches them)
+and five transport buttons, sold under the SINCO name too. The knobs are
+two columns of four, numbered row by row from the bottom left (knob 7
+is the top left one).
+
+**Pad Bank** picks who the pads are for: on bank A they control **one
+odj-player deck at a time**, and on bank B they're **odj-sampler's**.
+The pads send different notes on each bank, so odj tells them apart
+from the first press, and each bank keeps its own colours. `<` and `>`
+move bank A to the deck before or after, round from the last to the
+first; they never go to the sampler. The knobs are two decks' at a
+time: decks 1 and 2 while deck 1 or 2 has bank A, decks 3 and 4 while
+deck 3 or 4 does, whichever bank is on. Each deck taking bank A shows
+its number across the pads in white for half a second. Bank A nobody
+has yet goes to the first deck running. With a second SMC-PAD, `<` and
+`>` would skip the decks the other one controls. The apps agree on this
+between themselves, without odj-mixer.
+
+Everything on it can be reassigned in M-VAVE's own app, so odj doesn't
+assume what it sends: each odj app reads the pad's active preset from the
+pad itself, over the app's own protocol on its `SMC-PAD-Private` port,
+and follows it while it runs. A knob moved to another CC or channel, pads
+on another octave (Shift + pads 15 / 16), or another preset
+(Shift + pads 1–8) all keep working. The **DAW preset** (preset 2) is the
+exception: its knobs and buttons send Mackie Control on the pad's third
+port, which odj doesn't read.
+
+### Supported
+
+Bank A, controlling a deck, pads numbered as printed, from the bottom left:
+
+| | | | | |
+|---|---|---|---|---|
+| **Top row (13–16)** | Hot cue | Auto loop | Roll | Beatjump |
+| **Third row (9–12)** | Mode pad 1 | Mode pad 2 | Mode pad 3 | Mode pad 4 |
+| **Second row (5–8)** | Loop in | Loop out | Slip (held: quantize) | Headphone cue (PFL) |
+| **Bottom row (1–4)** | Cue | Play / pause (with Cue held: from the start; with Sync held: stutter) | Sync (held: master) | Loop on / off |
+
+Knobs: the left column is deck 1 (or 3), the right column deck 2 (or
+4).
+
+| | Bank A | Bank B |
+|---|---|---|
+| **Top row (knobs 7 / 8)** | High | Volume |
+| **Knobs 5 / 6** | Mid | Jog |
+| **Knobs 3 / 4** | Low | Tempo |
+| **Bottom row (knobs 1 / 2)** | Filter | Loop size ½ / ×2 |
+
+Bank A and Volume are odj-mixer's; Jog, Tempo and Loop size the
+deck's own.
+
+The knobs are **relative** while odj runs: each click moves its control
+a step from wherever it is, with no end to turn to. So moving the pads
+from decks 1 and 2 to decks 3 and 4 (or the keyboard moving something)
+never makes a knob jump. A click is 1/127 of a control's whole span, as
+a step of a knob sending where it is would be. odj makes them relative
+in the pad's working copy of the preset in use when it starts (see
+"Found on the hardware" below), and puts them back as they were when
+the last odj app using the pad quits. If odj is killed or crashes, the
+knobs stay relative until the pad is unplugged: other software would
+read 127 for each click right and 0 for each left until then.
+
+- **Mode pads:** the top row picks the pad mode, lit bright in the
+  mode's colour while it's the one, dim otherwise. The four mode pads
+  are that mode's, a page at a time as on the Zero (see its pad table
+  above): press the lit mode pad twice quickly for the other page, and
+  twice again to come back; it blinks while on the second page. Hot cue
+  + Beatjump together don't give the pads to the sampler (Pad Bank
+  does). Holding Hot cue while in Hot cue mode and pressing a pad
+  deletes its memory.
+- **Loop in / Loop out:** as odj-player's `I` and `O`: set the loop's
+  start and end. While looping, pressed, they adjust that end with the
+  Jog knob, 1/150 s a click, or ten times that spun fast (as the Jog
+  knob searches spun fast); pressed again, they stop. Lit yellow while
+  looping, the one adjusting its end blinking.
+- **Slip:** tapped, slip mode, lit red while on; held half a second,
+  quantize on or off for the track instead (shown on the deck's
+  screen). Either happens as it's let go.
+- **Headphone cue:** tapped, cues the deck holding the pads on the
+  headphones in odj-mixer, or stops: lit white while cued. Held, it
+  changes knobs instead, and doesn't cue when let go: each column's
+  Volume (bank B) is that deck's **Trim**, and the left column's Filter
+  (bank A) the **crossfader**. odj-mixer has to be running for it.
+- **Play from the start:** hold Cue and press Play. The deck plays from
+  the start of the track, and letting go of Cue doesn't stop it.
+- **Stutter:** hold Sync and press Play: the deck plays from the cue
+  point, again at each press. Letting go of Sync then neither syncs nor
+  makes the deck master.
+- **Transport buttons:** these are global, whoever has the pads. Play
+  toggles every deck: while any deck plays it pauses them all, and while
+  none does it starts every deck with a track loaded. Stop pauses every
+  deck on bank A, and on bank B stops every sample instead (as Space in
+  odj-sampler), leaving the decks playing. Rec
+  starts and stops recording the mix (odj-mixer's `R`).
+- **Pad colours:** Cue orange, Play green, Sync blue, Loop yellow, bright
+  while on and dim while off; Sync blinks while master, and Play flashes
+  white on each beat while playing (longer on the bar's first), showing
+  the tempo.
+- **Beatmatch guide on Sync:** while this deck and another play, and
+  this one isn't synced or master, the Sync pad shows how to match the
+  other by hand (the deck the Inpulse's guide matches against): red
+  while this deck is slower (speed up), cyan while it's faster (slow
+  down), green once the tempos match, blinking while the beats are
+  apart and steady once they're together. Synced, master, or with
+  nothing to match, it's the plain blue Sync pad.
+- **The other deck's beats on Cue:** while the guide shows, the Cue pad
+  flashes orange on the beats of the deck being matched against, beside
+  Play flashing white on this deck's: they flash together once the
+  beats are, and whichever flashes first is ahead. Otherwise it's the
+  Cue pad, lit while paused on the cue point. The mode pads
+  take the mode's colour: blue for hot cues (bright where there's a
+  memory), green for auto loops and orange for rolls (bright while that
+  one plays), purple for beatjumps. A pad pressed shows white, by the pad
+  itself. The second row: Loop in and out yellow while looping (the one
+  adjusting blinking), Slip
+  red while on, headphone cue white while cued. The colours are only
+  the pad's working copy: bank A gets its
+  own back when the last deck quits, bank B when odj-sampler quits, and
+  both at the latest when it's unplugged. Saving in M-VAVE's app while odj runs would keep odj's.
+- **Jog** works as the Zero's jog encoder: turned slowly, it bends a
+  playing deck to nudge it into phase, or steps a paused one; spun fast
+  (four clicks within about a tenth of a second), it searches through
+  the track, as the Inpulse's jog wheel does with Shift, until it slows
+  down again. **Tempo** moves the tempo a
+  7-bit fader's step a click, from wherever it is (after sync or the
+  keys moved it too), and 8 steps a click spun fast (as Jog searches
+  spun fast). **Loop size** halves or doubles the loop size a
+  click.
+
+Bank B, odj-sampler's: the 16 pads are its 16 pads, laid out as on its
+screen (its pad 1 top left, not the SMC's pad 1) — cyan,
+bright while playing, dim with a sample on it, dark without. While
+odj-sampler isn't running they do nothing and show the pad's own
+colours. Bank A's deck and the knobs stay as they
+were.
+
+### Not available on the SMC-PAD
+
+- **Sampler volume, master volume and browser:** no knob or pad is left
+  for them.
+  Use the keyboard (or odj-mixer) for those.
+- **Shift, Note Repeat and Knob Bank** are the pad's own: they send
+  nothing odj can use. Pad Bank sends nothing either, but odj follows
+  it by the notes the pads send (see above). Shift + `<` / `>` send the same as `<` /
+  `>`.
+- **Lights on the transport buttons:** set by the pad itself.
+
+### Not verified on the hardware yet
+
+Reading the preset and lighting the pads have been tried with odj's own
+code, and what the transport buttons send in the Performance preset
+(Control Change, not the MMC their records also carry). Moving the pad
+between apps, the number it shows, the layout and the colours haven't.
+Nor has bank B being the last group of pad records at every octave
+position: it was seen at one (pad 1 sending that group's note 52), and
+odj takes it as so at all of them.
+Two SMC-PADs at once can't work yet: they report the same name, and the
+apps can't tell two controllers of one name apart yet, so both would be
+read as the first.
+
+### Found on the hardware
+
+Recorded on the pad itself in December 2026, with the Performance
+preset (preset 1) active, to know what odj can rely on.
+
+**Buttons.** Each button pressed once while recording all three of the
+pad's ports:
+
+| Button | What the pad sends |
+|---|---|
+| `<` | CC 25 on channel 1: 127 pressed, 0 let go |
+| `>` | CC 26 on channel 1: 127 pressed, 0 let go |
+| Shift + `<` / Shift + `>` | the same as `<` / `>` |
+| Shift, Note Repeat, Knob Bank | nothing, and no change to the pad's state |
+| Pad Bank | nothing, but the pad's state (which odj reads) changes, and the pads then send the last group of pad records' notes: pad 1 note 52 rather than 84 |
+
+Nothing but `>` sends CC 26, so a deck changing on its own isn't
+another button standing in for `>`.
+
+**Knobs.** In every preset, each knob's record is six bytes: `kind, 2,
+channel, number, min, max`. The knobs send where they are, 0–127: the
+pad counts the turns and stops at either end, though the knobs turn
+endlessly. Knob 1 (bank A, bottom left) was set to each kind in the
+pad's working copy, on an unused CC, and turned both ways, slowly and
+fast:
+
+| Kind | What the knob sends |
+|---|---|
+| 0 (every factory knob but the DAW preset's) | Control Change: where it is, 0–127 |
+| 1 | Channel aftertouch: where it is, 0–127 |
+| 2 (the DAW preset's bank A, channel byte = Mackie channel 1–8) | Mackie Control on the pad's third port: a touch note (104 for channel 1), then pitch bend as the fader's place |
+| **3** | **Control Change, one message per click: 127 turned right, 0 turned left, with no end** |
+| 4 | not worked out |
+
+So kind 3 makes a knob relative, which odj could use to move each
+control from wherever it is (after switching decks, say), without the
+jump an absolute knob makes and with no end stop. The second byte set to
+1 or 3 instead of 2 changes nothing: the knob still sends where it is.
+A record written to the working copy works at once, and the pad keeps
+counting where the knob is while it's relative: put back to kind 0, it
+sends on from where it was.
+
+odj uses this: see the knobs above. It only changes knobs of kind 0
+(Control Change sending where they are), and puts kind 0 back on quitting,
+so a knob the preset itself had at kind 3 comes back as kind 0. A knob
+of kind 1 or 2 is left alone, and odj doesn't read it. Every odj app
+checks the knobs twice a second and makes them relative again if
+another app quitting put them back.
+
+To repeat these, with the pad plugged in (each is
+`cargo test -p odj-core <test> -- --ignored --nocapture`):
+
+- `smc_pad::live::knob_records` lists every preset's knob records;
+- `smc_pad::live::knob_in_relative_mode` sets knob 1's first two bytes
+  to each pair in `SMC_PROBE` in turn (`SMC_PROBE="3,2;0,2"`), 10
+  seconds each on CC 100, prints what the knob sends while you turn it,
+  and puts the knob back.

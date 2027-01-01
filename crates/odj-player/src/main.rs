@@ -154,6 +154,8 @@ fn start(
     // Which deck this is — same rule as the header's "DECK n" — picks
     // which remembered MIDI device is this deck's own (see `midi.rs`).
     let deck_n = deck_number.or_else(|| setup.link.as_ref().ok().map(|l| l.deck())).unwrap_or(1);
+    // And which app it is to an SMC-PAD, which controls one at a time.
+    odj_core::smc_hold::set_target(Some(odj_core::smc_hold::Target::Deck(deck_n)));
     let mut app = App::new(setup.deck, browser, key_release, setup.output, memory);
     app.set_midi(deck_n);
     if let Err(e) = &setup.link {

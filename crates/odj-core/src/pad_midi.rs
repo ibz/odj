@@ -13,7 +13,7 @@
 //! around), so each pad's note is learned from the device itself rather
 //! than assumed — see [`learn_pad_notes`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -40,6 +40,10 @@ pub type PadNotes = [Option<MidiKey>; PADS];
 /// and `true` for Note On, `false` for Note Off.
 pub type PadHandler = Arc<dyn Fn(usize, bool) + Send + Sync>;
 
+/// What a controller's Stop button does for this app, if it gives it
+/// one (see [`PadMidi::with_stop`]): an SMC-PAD's Stop, on bank B.
+pub type StopFn = Arc<dyn Fn() + Send + Sync>;
+
 /// Persists a [`PadConfig`] into the app's own fields of the shared
 /// settings file.
 pub type SaveFn = Box<dyn Fn(&PadConfig) -> std::io::Result<()> + Send>;
@@ -55,8 +59,12 @@ pub struct PadConfig {
     /// restoring rather than persisting a connection-order id.
     pub last: Option<String>,
     /// The MIDI note each pad responds to, per device:
-    /// `controllers[name][pad]`. An unlearned pad has no entry.
+    /// `controllers[name][pad]`. An unlearned pad has no entry. For a
+    /// device with built-in pads (see [`PadMidi::with_built_in`]), only
+    /// the pads the user changed: the built-in ones aren't saved.
     pub controllers: HashMap<String, HashMap<usize, MidiKey>>,
+    /// Per device with built-in pads, the pads the user cleared.
+    pub cleared: HashMap<String, HashSet<usize>>,
 }
 
 impl PadConfig {
@@ -89,10 +97,13 @@ pub struct DeviceRow {
 
 /// The rows Settings' MIDI tab lists — same shape and ordering as
 /// odj-mixer's own controller list (by stable name, known and present
-/// unioned together).
-pub fn device_rows(config: &PadConfig) -> Vec<DeviceRow> {
+/// unioned together). `notes` gives a device's pads (see
+/// [`PadMidi::notes`]).
+pub fn device_rows(config: &PadConfig, notes: impl Fn(&str) -> Option<PadNotes>) -> Vec<DeviceRow> {
     let ports = crate::midi::list_ports();
-    let mut names: Vec<String> = config.controllers.keys().cloned().collect();
+    let mut names: Vec<String> = config.controllers.keys().chain(config.cleared.keys()).cloned().collect();
+    names.sort();
+    names.dedup();
     for (id, label) in &ports {
         let name = crate::midi::stable_name(id, label);
         if !names.contains(&name) {
@@ -104,7 +115,7 @@ pub fn device_rows(config: &PadConfig) -> Vec<DeviceRow> {
         .into_iter()
         .map(|name| {
             let present = ports.iter().any(|(id, label)| crate::midi::stable_name(id, label) == name);
-            let mappings = config.controllers.get(&name).map_or(0, HashMap::len);
+            let mappings = notes(&name).map_or(0, |n| n.iter().flatten().count());
             DeviceRow { name, present, mappings }
         })
         .collect()
@@ -130,26 +141,56 @@ pub fn note_to_pad(note: MidiKey, pad_notes: &PadNotes) -> Option<usize> {
     note.lookups().into_iter().find_map(|key| pad_notes.iter().position(|&n| n == Some(key)))
 }
 
+/// A MIDI input for reading `port_id`'s notes, and what its messages
+/// are turned into first, for a controller that has that done (see
+/// `crate::smc_pad`).
+fn open_input(port_id: &str) -> Option<(midir::MidiInput, Option<crate::smc_pad::Translator>)> {
+    let mut input = midir::MidiInput::new("odj").ok()?;
+    let translator = crate::midi::device_slot(port_id).and_then(|(name, _)| crate::smc_pad::translator(&name));
+    input.ignore(midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex);
+    Some((input, translator))
+}
+
 /// Opens `port_id`, calling `handler(pad, true)` on Note On (velocity > 0)
 /// and `handler(pad, false)` on Note Off (or Note On with velocity 0, the
 /// running-status convention). `None` if the port no longer exists or
 /// can't be opened; dropping the returned connection closes it.
 pub fn connect(port_id: &str, handler: PadHandler, pad_notes: PadNotes) -> Option<midir::MidiInputConnection<()>> {
-    let mut input = midir::MidiInput::new("odj").ok()?;
-    input.ignore(midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex);
+    connect_with(port_id, handler, pad_notes, None)
+}
+
+/// [`connect`], and `stop()` for an SMC-PAD's Stop pressed where it
+/// reaches this app (`crate::smc_pad::Translator`: odj-sampler, on bank
+/// B).
+fn connect_with(
+    port_id: &str,
+    handler: PadHandler,
+    pad_notes: PadNotes,
+    stop: Option<StopFn>,
+) -> Option<midir::MidiInputConnection<()>> {
+    let (input, translator) = open_input(port_id)?;
+    let stop = stop.filter(|_| translator.is_some());
     let port = input.find_port_by_id(port_id)?;
     input
         .connect(
             &port,
             "odj-pads-in",
             move |_stamp, message, &mut ()| {
-                let &[status, note, velocity, ..] = message else { return };
-                let Some(pad) = note_to_pad(MidiKey::from_message(status, note), &pad_notes) else { return };
-                match status & 0xF0 {
-                    0x90 if velocity > 0 => handler(pad, true),
-                    0x80 | 0x90 => handler(pad, false),
-                    _ => {}
-                }
+                crate::smc_pad::each(&translator, message, |message| {
+                    if let Some(stop) = &stop
+                        && crate::smc_pad::is_stop_pressed(message)
+                    {
+                        stop();
+                        return;
+                    }
+                    let &[status, note, velocity, ..] = message else { return };
+                    let Some(pad) = note_to_pad(MidiKey::from_message(status, note), &pad_notes) else { return };
+                    match status & 0xF0 {
+                        0x90 if velocity > 0 => handler(pad, true),
+                        0x80 | 0x90 => handler(pad, false),
+                        _ => {}
+                    }
+                });
             },
             (),
         )
@@ -160,8 +201,7 @@ pub fn connect(port_id: &str, handler: PadHandler, pad_notes: PadNotes) -> Optio
 /// down the returned channel, with the channel it came on, for learning. `None` if the port can't be
 /// opened; the connection closes when the returned one is dropped.
 fn listen_notes(port_id: &str) -> Option<(midir::MidiInputConnection<()>, mpsc::Receiver<MidiKey>)> {
-    let mut input = midir::MidiInput::new("odj").ok()?;
-    input.ignore(midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex);
+    let (input, translator) = open_input(port_id)?;
     let port = input.find_port_by_id(port_id)?;
     let (tx, rx) = mpsc::channel();
     input
@@ -169,10 +209,12 @@ fn listen_notes(port_id: &str) -> Option<(midir::MidiInputConnection<()>, mpsc::
             &port,
             "odj-pads-learn",
             move |_stamp, message, &mut ()| {
-                let &[status, note, velocity, ..] = message else { return };
-                if status & 0xF0 == 0x90 && velocity > 0 {
-                    let _ = tx.send(MidiKey::from_message(status, note));
-                }
+                crate::smc_pad::each(&translator, message, |message| {
+                    let &[status, note, velocity, ..] = message else { return };
+                    if status & 0xF0 == 0x90 && velocity > 0 {
+                        let _ = tx.send(MidiKey::from_message(status, note));
+                    }
+                });
             },
             (),
         )
@@ -348,6 +390,7 @@ pub struct PadMidi {
     handler: PadHandler,
     save: SaveFn,
     built_in: Option<BuiltInFn>,
+    stop: Option<StopFn>,
 }
 
 impl PadMidi {
@@ -368,29 +411,85 @@ impl PadMidi {
             handler,
             save,
             built_in: None,
+            stop: None,
         }
+    }
+
+    /// Gives a controller's Stop button `stop` to do (see [`StopFn`]).
+    pub fn with_stop(mut self, stop: StopFn) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// Gives controllers with a built-in mapping (see
     /// `crate::midi_profiles`) their pads without learning: picked, or
-    /// found plugged in at [`Self::restore`], such a controller gets
-    /// `built_in`'s notes saved as if learned — so they show, and can be
-    /// changed or forgotten, like any learned ones.
+    /// found plugged in at [`Self::restore`], such a controller has
+    /// `built_in`'s notes, with only what the user changes on top of
+    /// them saved. They show, and can be changed, like learned ones;
+    /// forgetting the controller takes it back to them. Built-in notes
+    /// an older odj saved as learned ones are taken out of the config.
     pub fn with_built_in(mut self, built_in: BuiltInFn) -> Self {
+        let mut changed = false;
+        for (name, saved) in &mut self.config.controllers {
+            if let Some(notes) = built_in(name) {
+                let before = saved.len();
+                saved.retain(|&pad, note| notes.get(pad).copied().flatten() != Some(*note));
+                changed |= saved.len() != before;
+            }
+        }
+        self.config.controllers.retain(|_, saved| !saved.is_empty());
         self.built_in = Some(built_in);
+        if changed {
+            let _ = (self.save)(&self.config);
+        }
         self
     }
 
-    /// `name`'s learned notes, or — if it has none and a built-in
-    /// mapping — those, saved as its learned ones from now on.
-    fn notes_or_built_in(&mut self, name: &str) -> Option<PadNotes> {
-        if let Some(notes) = self.config.pad_notes_for(name) {
-            return Some(notes);
+    /// `name`'s built-in notes, if it has any.
+    fn built_in_of(&self, name: &str) -> Option<PadNotes> {
+        self.built_in.as_ref().and_then(|b| b(name))
+    }
+
+    /// `name`'s notes: its built-in ones, less the pads the user
+    /// cleared, with what the user learned over them — a note learned
+    /// on one pad leaves any other. `None` for a device with neither
+    /// built-in nor learned pads.
+    pub fn notes(&self, name: &str) -> Option<PadNotes> {
+        let saved = self.config.controllers.get(name);
+        let mut notes = match (self.built_in_of(name), saved) {
+            (Some(notes), _) => notes,
+            (None, Some(_)) => [None; PADS],
+            (None, None) => return None,
+        };
+        for &pad in self.config.cleared.get(name).into_iter().flatten() {
+            if let Some(n) = notes.get_mut(pad) {
+                *n = None;
+            }
         }
-        let notes = self.built_in.as_ref()?(name)?;
-        self.config.set_pad_notes_for(name.to_string(), notes);
-        let _ = (self.save)(&self.config);
+        for (&pad, &note) in saved.into_iter().flatten() {
+            if pad < PADS {
+                notes.iter_mut().filter(|n| **n == Some(note)).for_each(|n| *n = None);
+                notes[pad] = Some(note);
+            }
+        }
         Some(notes)
+    }
+
+    /// Saves `notes` as `name`'s: for a device with built-in pads, only
+    /// how they differ from those.
+    fn set_notes(&mut self, name: &str, notes: PadNotes) {
+        let built_in = self.built_in_of(name).unwrap_or([None; PADS]);
+        let saved: HashMap<usize, MidiKey> =
+            (0..PADS).filter(|&pad| notes[pad] != built_in[pad]).filter_map(|pad| notes[pad].map(|n| (pad, n))).collect();
+        let cleared: HashSet<usize> = (0..PADS).filter(|&pad| notes[pad].is_none() && built_in[pad].is_some()).collect();
+        self.config.controllers.remove(name);
+        self.config.cleared.remove(name);
+        if !saved.is_empty() {
+            self.config.controllers.insert(name.to_string(), saved);
+        }
+        if !cleared.is_empty() {
+            self.config.cleared.insert(name.to_string(), cleared);
+        }
     }
 
     /// Reconnects the remembered device, no picker: `config.last` by
@@ -410,8 +509,8 @@ impl PadMidi {
     pub fn restore(&mut self, or_only_known: bool) {
         if let Some(name) = self.config.last.clone()
             && let Some(port_id) = crate::midi::port_id_for(&name)
-            && let Some(notes) = self.notes_or_built_in(&name)
-            && let Some(conn) = connect(&port_id, self.handler.clone(), notes)
+            && let Some(notes) = self.notes(&name)
+            && let Some(conn) = connect_with(&port_id, self.handler.clone(), notes, self.stop.clone())
         {
             self.attach(conn, port_id, name);
             return;
@@ -422,8 +521,8 @@ impl PadMidi {
                 built_in(&name).is_some().then_some((id, name))
             });
             if let Some((id, name)) = found
-                && let Some(notes) = self.notes_or_built_in(&name)
-                && let Some(conn) = connect(&id, self.handler.clone(), notes)
+                && let Some(notes) = self.notes(&name)
+                && let Some(conn) = connect_with(&id, self.handler.clone(), notes, self.stop.clone())
             {
                 self.attach(conn, id, name.clone());
                 if self.config.last.is_none() {
@@ -440,12 +539,12 @@ impl PadMidi {
             .into_iter()
             .filter_map(|(id, label)| {
                 let name = crate::midi::stable_name(&id, &label);
-                let notes = self.config.pad_notes_for(&name)?;
+                let notes = self.notes(&name)?;
                 Some((id, name, notes))
             })
             .collect();
         let [(id, name, notes)] = known_present.as_slice() else { return };
-        if let Some(conn) = connect(id, self.handler.clone(), *notes) {
+        if let Some(conn) = connect_with(id, self.handler.clone(), *notes, self.stop.clone()) {
             self.attach(conn, id.clone(), name.clone());
             self.config.last = Some(name.clone());
             let _ = (self.save)(&self.config);
@@ -497,7 +596,7 @@ impl PadMidi {
     }
 
     pub fn rows(&self) -> Vec<DeviceRow> {
-        device_rows(&self.config)
+        device_rows(&self.config, |name| self.notes(name))
     }
 
     /// A status message from the last call, for the app to show.
@@ -515,7 +614,7 @@ impl PadMidi {
     /// was) and connects the device.
     pub fn finish_learn(&mut self, req: LearnRequest, notes: Option<PadNotes>) {
         if let Some(notes) = notes {
-            self.config.set_pad_notes_for(req.name.clone(), notes);
+            self.set_notes(&req.name, notes);
             self.connect_device(&req.port_id, &req.name, notes);
         }
     }
@@ -535,9 +634,10 @@ impl PadMidi {
         }
     }
 
-    /// `name`'s learned note per pad, `None` for an unlearned one.
+    /// `name`'s note per pad (see [`Self::notes`]), `None` for an
+    /// unlearned one.
     pub fn pad_notes_of(&self, name: &str) -> PadNotes {
-        self.config.pad_notes_for(name).unwrap_or([None; PADS])
+        self.notes(name).unwrap_or([None; PADS])
     }
 
     /// Handles a key on the Settings MIDI tab. `false` means it wasn't
@@ -601,7 +701,7 @@ impl PadMidi {
             self.status = Some(format!("MIDI device {name} is not connected"));
             return;
         };
-        match self.notes_or_built_in(name) {
+        match self.notes(name) {
             Some(notes) if self.device.as_deref() != Some(name) => self.connect_device(&port_id, name, notes),
             Some(_) => {}
             None => self.learn = Some(LearnRequest { name: name.to_string(), port_id, pad: None }),
@@ -613,7 +713,7 @@ impl PadMidi {
     /// connection is tied to one specific port and can't be redirected.
     fn connect_device(&mut self, port_id: &str, name: &str, notes: PadNotes) {
         self.detach();
-        match connect(port_id, self.handler.clone(), notes) {
+        match connect_with(port_id, self.handler.clone(), notes, self.stop.clone()) {
             Some(conn) => {
                 self.attach(conn, port_id.to_string(), name.to_string());
                 self.auto = true;
@@ -628,9 +728,24 @@ impl PadMidi {
     /// Forgets `name`'s learned pad notes and, if it's the one in use,
     /// stops listening to it too — the learned notes are the whole
     /// mapping, so a "forgotten" device still triggering pads would be
-    /// misleading.
+    /// misleading. A device with built-in pads goes back to just those
+    /// instead, and stays in use.
     fn forget_device(&mut self, name: &str) {
-        if self.config.controllers.remove(name).is_none() {
+        let learned = self.config.controllers.remove(name).is_some();
+        let cleared = self.config.cleared.remove(name).is_some();
+        if let Some(notes) = self.built_in_of(name) {
+            if learned || cleared {
+                let _ = (self.save)(&self.config);
+                if self.device.as_deref() == Some(name)
+                    && let Some(port_id) = crate::midi::port_id_for(name)
+                {
+                    self.connect_device(&port_id, name, notes);
+                }
+            }
+            self.status = Some(format!("MIDI pads for {name} back to built in"));
+            return;
+        }
+        if !learned {
             return;
         }
         if self.device.as_deref() == Some(name) {
@@ -651,24 +766,17 @@ impl PadMidi {
     /// device left with nothing learned is dropped entirely, and stops
     /// being used.
     fn set_pad_note(&mut self, name: &str, pad: usize, note: Option<MidiKey>) {
-        let map = self.config.controllers.entry(name.to_string()).or_default();
-        match note {
-            Some(note) => {
-                map.retain(|_, n| *n != note);
-                map.insert(pad, note);
-            }
-            None => {
-                map.remove(&pad);
-            }
+        let mut notes = self.pad_notes_of(name);
+        if let Some(note) = note {
+            notes.iter_mut().filter(|n| **n == Some(note)).for_each(|n| *n = None);
         }
-        if map.is_empty() {
-            self.config.controllers.remove(name);
-        }
+        notes[pad] = note;
+        self.set_notes(name, notes);
         let _ = (self.save)(&self.config);
         if self.device.as_deref() != Some(name) {
             return;
         }
-        match (crate::midi::port_id_for(name), self.config.pad_notes_for(name)) {
+        match (crate::midi::port_id_for(name), self.notes(name).filter(|n| n.iter().any(Option::is_some))) {
             (Some(port_id), Some(notes)) => self.connect_device(&port_id, name, notes),
             _ => self.detach(),
         }
@@ -832,7 +940,7 @@ mod tests {
         let mut notes = default_pad_notes();
         notes[7] = None; // left unlearned after an early Esc
         config.set_pad_notes_for("zzz-not-a-real-pad".into(), notes);
-        let row = device_rows(&config).into_iter().find(|r| r.name == "zzz-not-a-real-pad").expect("known row listed");
+        let row = device_rows(&config, |name| config.pad_notes_for(name)).into_iter().find(|r| r.name == "zzz-not-a-real-pad").expect("known row listed");
         assert_eq!(row.mappings, PADS - 1, "an unlearned pad isn't counted");
         assert!(!row.present, "nothing real is named this");
     }
@@ -909,20 +1017,64 @@ mod tests {
         assert_eq!(notes[4], None);
     }
 
+    /// A `PadMidi` as [`midi`] gives, with built-in pads 1–8 on
+    /// "zzz-built-in": notes 0–7 on channel 7.
+    fn built_in(config: PadConfig) -> (PadMidi, Arc<Mutex<Vec<PadConfig>>>, PadNotes) {
+        let (mut m, saved) = midi();
+        m.config = config;
+        let notes: PadNotes = std::array::from_fn(|i| (i < 8).then(|| on(6, i as u8)));
+        (m.with_built_in(Box::new(move |name| (name == "zzz-built-in").then_some(notes))), saved, notes)
+    }
+
     #[test]
-    fn built_in_pads_are_saved_as_learned_ones_and_learned_ones_win() {
-        let (m, saved) = midi();
-        let built_in: PadNotes = std::array::from_fn(|i| (i < 8).then(|| on(6, i as u8)));
-        let mut m = m.with_built_in(Box::new(move |name| (name == "zzz-built-in").then_some(built_in)));
+    fn built_in_pads_are_never_saved_and_only_whats_changed_is() {
+        let (mut m, saved, notes) = built_in(PadConfig::default());
+        assert_eq!(m.notes("zzz-unknown"), None, "nothing learned, nothing built in");
+        assert_eq!(m.notes("zzz-built-in"), Some(notes));
+        assert!(m.config.controllers.is_empty() && saved.lock().unwrap().is_empty(), "nothing saved for it");
+        assert_eq!(m.rows().iter().find(|r| r.name == "zzz-built-in").map(|r| r.mappings), None, "not plugged in: not listed");
 
-        assert_eq!(m.notes_or_built_in("zzz-unknown"), None, "nothing learned, nothing built in");
-        assert_eq!(m.notes_or_built_in("zzz-built-in"), Some(built_in));
-        assert_eq!(m.config.pad_notes_for("zzz-built-in"), Some(built_in), "kept as learned notes");
-        assert!(!saved.lock().unwrap().is_empty(), "and saved");
-
-        // Changing one pad sticks: the built-in notes don't come back.
+        // Pad 1 on another note, and pad 2's note onto pad 9.
         m.set_pad_note("zzz-built-in", 0, any(60));
-        assert_eq!(m.notes_or_built_in("zzz-built-in").unwrap()[0], any(60));
+        m.set_pad_note("zzz-built-in", 8, Some(on(6, 1)));
+        let now = m.notes("zzz-built-in").unwrap();
+        assert_eq!((now[0], now[1], now[8], now[2]), (any(60), None, Some(on(6, 1)), notes[2]));
+        assert_eq!(m.config.controllers["zzz-built-in"].len(), 2, "just those two");
+        assert_eq!(m.rows().iter().find(|r| r.name == "zzz-built-in").unwrap().mappings, 8);
+
+        // Cleared stays cleared; back where built in, nothing is saved.
+        m.set_pad_note("zzz-built-in", 3, None);
+        assert_eq!(m.notes("zzz-built-in").unwrap()[3], None);
+        m.set_pad_note("zzz-built-in", 3, notes[3]);
+        m.set_pad_note("zzz-built-in", 0, notes[0]);
+        m.set_pad_note("zzz-built-in", 1, notes[1]);
+        assert_eq!(m.notes("zzz-built-in"), Some(notes));
+        assert!(m.config.controllers.is_empty() && m.config.cleared.is_empty(), "{:?}", m.config);
+    }
+
+    #[test]
+    fn forgetting_a_built_in_controller_takes_it_back_to_its_pads() {
+        let (mut m, _, notes) = built_in(PadConfig::default());
+        m.set_pad_note("zzz-built-in", 0, any(60));
+        m.set_pad_note("zzz-built-in", 1, None);
+        m.forget_device("zzz-built-in");
+        assert_eq!(m.notes("zzz-built-in"), Some(notes));
+        assert!(m.config.controllers.is_empty() && m.config.cleared.is_empty());
+        assert!(m.take_status().is_some_and(|s| s.contains("back to built in")));
+    }
+
+    #[test]
+    fn built_in_pads_saved_by_an_older_odj_come_out() {
+        let mut config = PadConfig::default();
+        let mut old: PadNotes = std::array::from_fn(|i| (i < 8).then(|| on(6, i as u8)));
+        old[0] = any(60);
+        config.set_pad_notes_for("zzz-built-in".into(), old);
+        config.set_pad_notes_for("zzz-learned".into(), default_pad_notes());
+        let (m, saved, _) = built_in(config);
+        assert_eq!(m.config.controllers["zzz-built-in"], HashMap::from([(0, MidiKey::any_channel(60))]), "the user's own stays");
+        assert_eq!(m.config.controllers["zzz-learned"].len(), PADS, "no built-in pads: left alone");
+        assert_eq!(saved.lock().unwrap().len(), 1, "saved once");
+        assert_eq!(m.notes("zzz-built-in").unwrap()[..2], [any(60), Some(on(6, 1))]);
     }
 
     #[test]

@@ -388,9 +388,7 @@ fn apply_record_search(search_back: &mut Option<Hold>, search_fwd: &mut Option<H
 fn bind_knob(targets: &Targets, controller: &str, cc: MidiKey, target: String) {
     targets.bind(cc, target.clone());
     let mut settings = odj_core::memory::load_settings();
-    let knobs = settings.mixer_midi_controllers.entry(controller.to_string()).or_default();
-    knobs.retain(|_, c| *c != cc);
-    knobs.insert(target, cc);
+    midi::save_bind(&mut settings, controller, cc, target);
     let _ = odj_core::memory::save_settings(&settings);
 }
 
@@ -410,12 +408,7 @@ fn unbind_knob(targets: &Targets, controller: &str, target: &str) {
 /// `Targets` at all, so only its saved map needs changing.
 fn unbind_saved(controller: &str, target: &str) {
     let mut settings = odj_core::memory::load_settings();
-    if let Some(knobs) = settings.mixer_midi_controllers.get_mut(controller) {
-        knobs.remove(target);
-        if knobs.is_empty() {
-            settings.mixer_midi_controllers.remove(controller);
-        }
-    }
+    midi::save_unbind(&mut settings, controller, target);
     let _ = odj_core::memory::save_settings(&settings);
 }
 
@@ -467,15 +460,13 @@ fn set_buffer_frames_setting(frames: u32) {
 /// already: an entry with nothing mapped in it isn't a controller
 /// worth remembering (see [`ControllerRow`]) — [`bind_knob`] is what
 /// actually creates one, the first time something's mapped on it.
-/// The exception is a controller with a built-in mapping (see
-/// `midi::seed_built_in`), which is saved with it straight away.
-/// Returns whatever `name` already has mapped (or an empty map if
+/// A controller with a built-in mapping has it without anything saved
+/// (see `midi::knobs`). Returns whatever `name` already has mapped (or an empty map if
 /// it's never been used before), for the caller to seed a fresh
 /// `Targets` with when switching to it live (see [`run`]'s MIDI tab).
 fn set_controller(name: &str) -> HashMap<String, MidiKey> {
     let mut settings = odj_core::memory::load_settings();
-    midi::seed_built_in(&mut settings, name);
-    let knobs = settings.mixer_midi_controllers.get(name).cloned().unwrap_or_default();
+    let knobs = midi::knobs(&settings, name);
     settings.mixer_midi_last = Some(name.to_string());
     let _ = odj_core::memory::save_settings(&settings);
     knobs
@@ -483,7 +474,8 @@ fn set_controller(name: &str) -> HashMap<String, MidiKey> {
 
 /// Removes `name` from the known MIDI controllers, and its own
 /// mappings with it — the inverse of ever having been learned, not
-/// just of being currently plugged in (see [`ControllerRow`]). A
+/// just of being currently plugged in (see [`ControllerRow`]). One with
+/// a built-in mapping goes back to just that. A
 /// no-op if `name` has nothing mapped already — there's nothing to
 /// forget there, same as `run`'s own `X`/`Delete` handler only calls
 /// this when `ControllerRow::mappings` is actually nonzero. Doesn't
@@ -493,7 +485,7 @@ fn set_controller(name: &str) -> HashMap<String, MidiKey> {
 fn forget_controller(name: &str) {
     let mut settings = odj_core::memory::load_settings();
     settings.mixer_midi_controllers.remove(name);
-    settings.mixer_midi_profile_versions.remove(name);
+    settings.mixer_midi_cleared.remove(name);
     if settings.mixer_midi_last.as_deref() == Some(name) {
         settings.mixer_midi_last = None;
     }
@@ -1040,6 +1032,13 @@ pub fn run(
     // `Some(text so far)` while a Broadcast field is being typed into.
     let mut broadcast_edit: Option<String> = None;
     let mut master_saver = MasterSaver::new(routing.lock().unwrap_or_else(|e| e.into_inner()).master());
+    // Which pair of decks the controller's knobs are, on one where that
+    // goes by who holds its pads (an SMC-PAD).
+    let mut knob_decks: Option<[u8; 2]> = None;
+    // Held while each deck's on the headphones, for a deck lighting its
+    // controller's headphone cue button itself.
+    let mut cue_markers: Vec<Option<odj_core::control::Control>> =
+        (0..odj_core::link::MAX_DECKS).map(|_| None).collect();
 
     loop {
         master_saver.tend(routing.lock().unwrap_or_else(|e| e.into_inner()).master(), Instant::now());
@@ -1104,6 +1103,17 @@ pub fn run(
                 midi_port = port;
             }
         }
+        if let Some(name) = controller.as_deref()
+            && odj_core::midi_profiles::follows_holder(name)
+        {
+            let now = odj_core::smc_hold::knob_decks(midi::holder(name));
+            if knob_decks != Some(now) {
+                knob_decks = Some(now);
+                let knobs = midi::knobs(&odj_core::memory::load_settings(), name);
+                targets.replace(knobs.iter().map(|(t, &cc)| (cc, t.clone())).collect());
+            }
+        }
+        mark_cued(&mut cue_markers, &routing.lock().unwrap_or_else(|e| e.into_inner()));
         tend_broadcast(&mut broadcast, &mut broadcast_error, routing, &mut status);
         if RECORD_PRESSED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             toggle_mix_recording(&mut mix_recording, routing, &mut status);
@@ -1127,8 +1137,16 @@ pub fn run(
             };
             let main_output = routing.lock().unwrap_or_else(|e| e.into_inner()).main_output();
             let saved = odj_core::memory::load_settings();
-            let broadcast_settings = saved.mixer_broadcast;
-            let known_controllers = saved.mixer_midi_controllers;
+            let broadcast_settings = saved.mixer_broadcast.clone();
+            // Every controller's knobs, its built-in ones included.
+            let known_controllers: HashMap<String, HashMap<String, MidiKey>> = saved
+                .mixer_midi_controllers
+                .keys()
+                .chain(saved.mixer_midi_cleared.keys())
+                .chain(odj_core::midi::list_ports().iter().map(|(id, label)| odj_core::midi::stable_name(id, label)).collect::<Vec<_>>().iter())
+                .map(|name| (name.clone(), midi::knobs(&saved, name)))
+                .filter(|(_, knobs)| !knobs.is_empty())
+                .collect();
             let controller_rows = build_controller_rows(&known_controllers);
             let (buffer_frames, buffer_rate) = {
                 let r = routing.lock().unwrap_or_else(|e| e.into_inner());
@@ -2145,6 +2163,19 @@ fn draw_channel(f: &mut Frame, area: Rect, ch: &Channel, selected: bool, active_
 
     let backlog = routing.input_backlog(&ch.key);
     f.render_widget(Paragraph::new(buffer_lines(buffer_area.width, backlog)), buffer_area);
+}
+
+/// Holds `odj_core::control::cued_role(n)` in `markers[n - 1]` while
+/// deck n is cued, and lets go of it once it isn't.
+fn mark_cued(markers: &mut [Option<odj_core::control::Control>], routing: &crate::routing::Routing) {
+    for (deck, marker) in (1..).zip(markers.iter_mut()) {
+        let key = (odj_core::audio::deck_sink_name(deck), odj_core::audio::Route::Stereo(0, 1));
+        if !routing.is_cued(&key) {
+            *marker = None;
+        } else if marker.is_none() {
+            *marker = odj_core::control::Control::open(&odj_core::control::cued_role(deck)).ok();
+        }
+    }
 }
 
 /// The row above a strip's fader: a `CUE` badge while it's cued on the

@@ -24,7 +24,7 @@ use odj_core::lights::Lights;
 use odj_core::midi::MidiKey;
 use odj_core::midi_profiles::{self, RING_STEPS, Ring, RingLight, AUTO_LOOP_BEATS, DeckControl, DeckLight, Light, MessageKind, PAD_JUMP_BEATS, PAD_ROLL_BEATS, PadMode, ROLL_BEATS};
 
-use crate::engine::{Deck, Snapshot};
+use crate::engine::{Deck, LoopEdge, Snapshot};
 
 /// How far a paused deck's playhead moves per jog tick, in CD frames
 /// (1/75 s) — the same unit `,`/`.` step by — and so does a loop's out
@@ -47,6 +47,16 @@ const JOG_SEARCH_MAX: f64 = 32.0;
 /// bending on the smaller steps it sends along the way.
 const FAST_JOG_STEPS: f64 = 12.0;
 const FAST_JOG_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
+/// How many tempo steps a click of an endless tempo knob
+/// (`DeckControl::TempoStep`) is, turned fast: [`FAST_CLICKS`] within
+/// [`FAST_CLICK_WINDOW`], as a fast-turned jog searches.
+const FAST_TEMPO_STEPS: f64 = 8.0;
+/// On a controller whose encoders send a click at a time (an SMC-PAD's,
+/// see `midi_profiles::click_encoders`), this many jog clicks within
+/// [`FAST_CLICK_WINDOW`] search rather than bend, then on for
+/// [`FAST_JOG_HOLD`] after each.
+const FAST_CLICKS: usize = 4;
+const FAST_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
 /// How far off the tempo can be, as a factor, and the phase, in beats,
 /// and still read as matched on the beatmatch guide.
 const GUIDE_TEMPO: f64 = 0.001;
@@ -143,6 +153,14 @@ pub struct Transport {
     /// The controller's display, if it has one: this deck's half goes to
     /// odj-mixer, which writes it (see `odj_core::display`).
     display: Option<Display>,
+    /// This deck's number.
+    deck: u8,
+    /// odj-sampler's pads as last read (see
+    /// `odj_core::display::sampler_pads`), and when, for pads lit by them.
+    sampler: Option<(Instant, Option<String>)>,
+    /// Whether odj-mixer has this deck on the headphones, as last looked
+    /// at, and when (see `DeckLight::HeadphoneCue`).
+    cued: Option<(Instant, bool)>,
     _conn: midir::MidiInputConnection<()>,
 }
 
@@ -168,7 +186,35 @@ impl Transport {
         // Twice a second, on the clock every deck shares, so two decks'
         // lights blink together.
         let blink = (odj_core::link::now() * 2.0) as i64 % 2 == 0;
+        if snap.pad_mode != PadMode::Sampler {
+            self.sampler = None;
+        } else if self.sampler.as_ref().is_none_or(|(at, _)| at.elapsed() >= DISPLAY_EVERY) {
+            self.sampler = Some((Instant::now(), odj_core::display::sampler_pads()));
+        }
+        let sampler = self.sampler.as_ref().and_then(|(_, pads)| pads.as_deref());
+        if map.iter().any(|&(light, _)| light == DeckLight::HeadphoneCue)
+            && self.cued.is_none_or(|(at, _)| at.elapsed() >= DISPLAY_EVERY)
+        {
+            self.cued = Some((Instant::now(), odj_core::control::any_running(&odj_core::control::cued_role(self.deck))));
+        }
+        let cued = self.cued.is_some_and(|(_, cued)| cued);
         for &(light, out) in map.iter() {
+            if let DeckLight::ModePad(i) = light {
+                lights.set(out.status, out.number, mode_pad_value(self.deck, i, snap, sampler));
+                continue;
+            }
+            if light == DeckLight::CueBeat {
+                lights.set(out.status, out.number, cue_beat_value(snap, tempo_guide));
+                continue;
+            }
+            if light == DeckLight::PlayBeat {
+                lights.set(out.status, out.number, play_beat_value(snap));
+                continue;
+            }
+            if light == DeckLight::SyncGuide {
+                lights.set(out.status, out.number, sync_guide_value(snap, tempo_guide, blink));
+                continue;
+            }
             let on = match light {
                 DeckLight::SyncOrMaster if snap.sync.master => blink,
                 DeckLight::PadMode(mode) if mode == snap.pad_mode && snap.pad_page == 1 => blink,
@@ -179,6 +225,9 @@ impl Transport {
                 {
                     blink
                 }
+                DeckLight::HeadphoneCue => cued,
+                DeckLight::LoopIn if snap.loop_adjust == Some(LoopEdge::In) => blink,
+                DeckLight::LoopOut if snap.loop_adjust == Some(LoopEdge::Out) => blink,
                 light => lit(light, snap, tempo_guide),
             };
             lights.show(out, on);
@@ -398,21 +447,32 @@ fn beats(b: f64) -> String {
     if b >= 1.0 { format!("{}", b.round() as u32) } else { format!("1/{}", (1.0 / b).round() as u32) }
 }
 
+/// What's said when a deck's pads go into `mode`.
+fn pad_mode_status(mode: PadMode) -> &'static str {
+    match mode {
+        PadMode::HotCue => "Pads: hot cues",
+        PadMode::AutoLoop => "Pads: auto loops of 1, 2, 4 and 8 beats",
+        PadMode::Roll => "Pads: rolls of 1/4, 1/2, 1 and 2 beats",
+        PadMode::BeatJump => "Pads: beatjump -4, -1, +1 and +4 beats",
+        PadMode::Sampler => "Pads: sampler",
+    }
+}
+
 /// Whether `light` is lit for a deck in state `snap`.
 fn lit(light: DeckLight, snap: &Snapshot, tempo_guide: Option<f64>) -> bool {
     use DeckLight::*;
     // The phase only once the tempo matches: until then it drifts anyway.
     let phase = tempo_guide.filter(|g| (g - 1.0).abs() <= GUIDE_TEMPO).and(snap.sync.phase).map(|(_, beats)| beats);
     match light {
-        Play => snap.playing || snap.sync.waiting,
+        Play | PlayBeat => snap.playing || snap.sync.waiting,
         // Paused on the cue point, ready to go from there, or previewing it.
-        Cue => snap.track.is_some() && (snap.cue_preview || (!snap.playing && (snap.pos - snap.cue).abs() < 1.0)),
+        Cue | CueBeat => snap.track.is_some() && (snap.cue_preview || (!snap.playing && (snap.pos - snap.cue).abs() < 1.0)),
         Sync => snap.sync.synced,
         SyncMaster => snap.sync.master,
-        SyncOrMaster => snap.sync.synced || snap.sync.master,
+        SyncOrMaster | SyncGuide => snap.sync.synced || snap.sync.master,
         Slip => snap.slip,
         Quantize => snap.quantize,
-        Loop => snap.looping,
+        Loop | LoopIn | LoopOut => snap.looping,
         Memory(i) => snap.memories.len() > usize::from(i),
         Roll(i) => snap.roll.is_some_and(|beats| (beats - ROLL_BEATS[usize::from(i)]).abs() < 1e-9),
         BeatJump(_) => false,
@@ -425,6 +485,97 @@ fn lit(light: DeckLight, snap: &Snapshot, tempo_guide: Option<f64>) -> bool {
         PhaseBehind => phase.is_some_and(|p| p < -GUIDE_PHASE),
         PhaseAhead => phase.is_some_and(|p| p > GUIDE_PHASE),
         Beat => beat_lit(snap),
+        ModePad(_) => false, // see `mode_pad_value`
+        HeadphoneCue => false, // odj-mixer's: see `Transport::show`
+    }
+}
+
+/// The colour (see `odj_core::smc_pad::colour`) pad `i` of deck `deck`'s
+/// that its pad mode decides shows, in state `snap`, with odj-sampler's
+/// pads `sampler` (see `odj_core::display::sampler_pads`): the mode's
+/// colour, bright for a memory there, the loop or roll it makes playing,
+/// or its sample playing; dim otherwise, and dark for a sampler pad with
+/// nothing on it.
+fn mode_pad_value(deck: u8, i: u8, snap: &Snapshot, sampler: Option<&str>) -> u8 {
+    use odj_core::smc_pad::colour::{OFF, bright, dim};
+    let colour = midi_profiles::mode_pad_colour(snap.pad_mode);
+    let (page, i) = midi_profiles::pad_on_page(usize::from(i), snap.pad_page);
+    let on = match snap.pad_mode {
+        PadMode::HotCue => snap.memories.len() > i + 4 * page,
+        PadMode::AutoLoop => snap.looping && snap.loop_beats.is_some_and(|b| (b - AUTO_LOOP_BEATS[page][i]).abs() < 1e-6),
+        PadMode::Roll => {
+            snap.roll.is_some_and(|b| (b - ROLL_BEATS[usize::from(PAD_ROLL_BEATS[page][i])]).abs() < 1e-9)
+        }
+        PadMode::BeatJump => false,
+        PadMode::Sampler => {
+            let pad = usize::from(deck - 1) * 4 + i + page * midi_profiles::SAMPLER_PAGE_PADS;
+            match sampler.and_then(|pads| pads.chars().nth(pad)) {
+                Some('*') => true,
+                Some('o') => false,
+                _ => return OFF,
+            }
+        }
+    };
+    if on { bright(colour) } else { dim(colour) }
+}
+
+/// The colour (see `odj_core::smc_pad::colour`) a Play pad flashing the
+/// beat (`DeckLight::PlayBeat`) shows in state `snap`: bright green
+/// while playing, white at the start of each beat (for longer on the
+/// bar's first), dim green while paused.
+fn play_beat_value(snap: &Snapshot) -> u8 {
+    use odj_core::smc_pad::colour::{GREEN, WHITE, bright, dim};
+    if !lit(DeckLight::Play, snap, None) {
+        dim(GREEN)
+    } else if snap.playing && beat_lit(snap) {
+        bright(WHITE)
+    } else {
+        bright(GREEN)
+    }
+}
+
+/// The colour a Cue pad showing the other deck's beats
+/// (`DeckLight::CueBeat`) shows in state `snap`, with the beatmatch
+/// guide's tempo `tempo_guide`: while the guide's showing, bright orange
+/// at the start of each beat of the deck this one's matched against
+/// (this deck's beat less how far apart they are, see
+/// `SyncView::phase`) and dim between; otherwise a Cue pad's.
+fn cue_beat_value(snap: &Snapshot, tempo_guide: Option<f64>) -> u8 {
+    use odj_core::smc_pad::colour::{ORANGE, bright, dim};
+    let other = tempo_guide.and(snap.sync.phase).filter(|_| snap.playing && !snap.sync.synced);
+    let on = match (other, &snap.grid, &snap.track) {
+        (Some((_, apart)), Some(grid), Some(track)) => {
+            (grid.beat_at(snap.pos, f64::from(track.sample_rate)) - apart).rem_euclid(1.0) < BEAT_FLASH
+        }
+        _ => lit(DeckLight::Cue, snap, tempo_guide),
+    };
+    if on { bright(ORANGE) } else { dim(ORANGE) }
+}
+
+/// The colour a Sync pad showing the beatmatch guide
+/// (`DeckLight::SyncGuide`) shows in state `snap`, with the guide's tempo
+/// `tempo_guide` (see `Deck::tempo_guide`), `blink` the shared blink's
+/// half it's in: synced or master, or with nothing to match, blue as a
+/// Sync pad (bright while synced, blinking while master); otherwise red
+/// while too slow, cyan while too fast, and green once the tempos
+/// match, blinking while the beats are apart.
+fn sync_guide_value(snap: &Snapshot, tempo_guide: Option<f64>, blink: bool) -> u8 {
+    use odj_core::smc_pad::colour::{BLUE, CYAN, GREEN, RED, bright, dim};
+    use DeckLight::*;
+    if snap.sync.master {
+        return if blink { bright(BLUE) } else { dim(BLUE) };
+    }
+    if snap.sync.synced || tempo_guide.is_none() {
+        return if lit(SyncOrMaster, snap, tempo_guide) { bright(BLUE) } else { dim(BLUE) };
+    }
+    if lit(SpeedUp, snap, tempo_guide) {
+        bright(RED)
+    } else if lit(SlowDown, snap, tempo_guide) {
+        bright(CYAN)
+    } else if (lit(PhaseBehind, snap, tempo_guide) || lit(PhaseAhead, snap, tempo_guide)) && !blink {
+        dim(GREEN)
+    } else {
+        bright(GREEN)
     }
 }
 
@@ -469,6 +620,9 @@ pub fn open(
     // A controller that has to be told it's online says when it goes
     // offline in System Exclusive, so it's heard then.
     let mut online = odj_core::online::Online::open(device);
+    // One whose messages are turned into its fixed layout first (see
+    // `odj_core::smc_pad`).
+    let translator = odj_core::smc_pad::translator(device);
     input.ignore(if online.is_some() {
         midir::Ignore::ActiveSense | midir::Ignore::Time
     } else {
@@ -484,8 +638,12 @@ pub fn open(
         .then(odj_core::display::Sender::open)
         .and_then(Result::ok)
         .map(|sender| Display { sender, deck: deck_n, touched: touched.clone(), fine: fine_shown.clone(), sent_at: None });
-    let mut state = State { jog: jog.clone(), tx, touched, fine_shown, fast_jog_search: sign_bit,
+    let by_clicks = midi_profiles::click_encoders(device);
+    let mut state = State { jog: jog.clone(), tx, touched, fine_shown, fast_jog_search: sign_bit || by_clicks,
+        clicks: by_clicks.then(Default::default),
+        sampler_pair: midi_profiles::sampler_mode_pair(device),
         any_browsing: || odj_core::control::any_running(crate::app::BROWSING),
+        any_playing: || odj_core::control::any_running(crate::app::PLAYING),
         ..State::default()
     };
     let deck_lights = midi_profiles::deck_lights(device, deck_n);
@@ -503,14 +661,16 @@ pub fn open(
                 if let Some(online) = &mut online {
                     online.heard(message);
                 }
-                let Some((control, input)) = decode(message, &controls, sign_bit) else { return };
-                let mut deck = deck.lock().unwrap_or_else(|e| e.into_inner());
-                state.act(&mut deck, control, input);
+                odj_core::smc_pad::each(&translator, message, |message| {
+                    let Some((control, input)) = decode(message, &controls, sign_bit) else { return };
+                    let mut deck = deck.lock().unwrap_or_else(|e| e.into_inner());
+                    state.act(&mut deck, control, input);
+                });
             },
             (),
         )
         .ok()?;
-    Some(Transport { jog, events, lights, rings, display, _conn: conn })
+    Some(Transport { jog, events, lights, rings, display, deck: deck_n, sampler: None, cued: None, _conn: conn })
 }
 
 /// A relative control's value (a jog wheel, an encoder) as signed steps:
@@ -542,6 +702,30 @@ fn relative(v: u8) -> f64 {
 /// or fewer), up to 9 times as many turned fastest (18 at a time).
 fn accelerated(steps: f64) -> f64 {
     steps * (steps.abs() / 2.0).max(1.0)
+}
+
+/// How quickly an encoder sending a click at a time is turning (see
+/// [`FAST_CLICKS`]).
+#[derive(Default)]
+struct ClickRate {
+    clicks: std::collections::VecDeque<Instant>,
+    until: Option<Instant>,
+}
+
+impl ClickRate {
+    /// Whether a click at `now` is of a fast turn: the last of
+    /// [`FAST_CLICKS`] within [`FAST_CLICK_WINDOW`], or within
+    /// [`FAST_JOG_HOLD`] of one.
+    fn fast(&mut self, now: Instant) -> bool {
+        self.clicks.push_back(now);
+        while self.clicks.front().is_some_and(|&at| now.duration_since(at) > FAST_CLICK_WINDOW) {
+            self.clicks.pop_front();
+        }
+        if self.clicks.len() >= FAST_CLICKS {
+            self.until = Some(now + FAST_JOG_HOLD);
+        }
+        self.until.is_some_and(|until| now < until)
+    }
 }
 
 /// A decoded message: a button going down or up, or a fader/wheel value.
@@ -610,12 +794,28 @@ struct State {
     fast_jog_search: bool,
     /// Searching with the jog until then.
     searching_until: Option<Instant>,
+    /// When the last jog clicks came, on a controller whose encoders
+    /// send a click at a time (see [`FAST_CLICKS`]); `None` on others.
+    clicks: Option<std::collections::VecDeque<Instant>>,
+    /// The same for the tempo knob's (see [`FAST_TEMPO_STEPS`]).
+    tempo_clicks: ClickRate,
+    /// Whether Cue's held down (see `DeckControl::PlayOrStart`).
+    cue_held: bool,
+    /// Whether Play's stuttered while Sync's been held, so letting go of
+    /// Sync does nothing (see `DeckControl::PlayOrStart`).
+    sync_used: bool,
+    /// When Slip went down, while it's held (see `DeckControl::SlipOrQuantize`).
+    slip_down: Option<Instant>,
     /// Whether any deck has its browser open.
     any_browsing: fn() -> bool,
+    /// Whether any deck is playing (see `DeckControl::PlayPauseAll`).
+    any_playing: fn() -> bool,
     /// When Sync went down, while it's held (see `DeckControl::SyncOrMaster`).
     sync_down: Option<Instant>,
     /// The same for `DeckControl::StutterOrStart`.
     stutter_down: Option<Instant>,
+    /// The same for `DeckControl::NextPadMode`.
+    next_mode_down: Option<Instant>,
     /// The pad mode button last pressed, and when, for a double press.
     mode_pressed: Option<(PadMode, Instant)>,
     /// The pad mode buttons held down, for two together.
@@ -623,6 +823,9 @@ struct State {
     /// The deck's pad mode and page as the first of those went down: the
     /// pair pressed in Sampler mode turns its page.
     held_from: (PadMode, u8),
+    /// Whether the sampler pair together are the sampler
+    /// (`midi_profiles::sampler_mode_pair`).
+    sampler_pair: bool,
 }
 
 impl Default for State {
@@ -640,12 +843,20 @@ impl Default for State {
             touched: Arc::default(),
             fast_jog_search: false,
             searching_until: None,
+            clicks: None,
+            tempo_clicks: ClickRate::default(),
+            cue_held: false,
+            sync_used: false,
+            slip_down: None,
             any_browsing: || false,
+            any_playing: || false,
             sync_down: None,
             stutter_down: None,
+            next_mode_down: None,
             mode_pressed: None,
             modes_held: Vec::new(),
             held_from: (PadMode::HotCue, 0),
+            sampler_pair: true,
         }
     }
 }
@@ -659,7 +870,7 @@ impl State {
         use DeckControl::*;
         let row = match control {
             Jog | JogSearch | LoopSize | Browse | BrowseShift | BrowseOrOpen => Some(Row::Encoders),
-            Tempo | TempoFine | PitchCoarse | PitchFine => Some(Row::Faders),
+            Tempo | TempoFine | TempoStep | PitchCoarse | PitchFine => Some(Row::Faders),
             _ => None,
         };
         if let Some(row) = row {
@@ -667,15 +878,33 @@ impl State {
         }
         match (control, input) {
             (Play, Input::Down) => deck.play_pause(),
+            (PlayOrStart, Input::Down) if self.cue_held => deck.start_play(),
+            (PlayOrStart, Input::Down) if self.sync_down.is_some() => {
+                self.sync_used = true;
+                deck.stutter();
+            }
+            (PlayOrStart, Input::Down) => deck.play_pause(),
             // A controller's button always reports its release, so Cue can
             // always be held to preview.
-            (Cue, Input::Down) => deck.cue_down(true),
-            (Cue, Input::Up) => deck.cue_up(),
+            (Cue, Input::Down) => {
+                self.cue_held = true;
+                deck.cue_down(true);
+            }
+            (Cue, Input::Up) => {
+                self.cue_held = false;
+                deck.cue_up();
+            }
             (Sync, Input::Down) => self.say(Event::Status(crate::actions::toggle_sync(deck))),
             (SyncMaster, Input::Down) => self.say(Event::Status(crate::actions::claim_master(deck))),
-            (SyncOrMaster, Input::Down) => self.sync_down = Some(Instant::now()),
+            (SyncOrMaster, Input::Down) => {
+                self.sync_down = Some(Instant::now());
+                self.sync_used = false;
+            }
             (SyncOrMaster, Input::Up) => {
                 let Some(down) = self.sync_down.take() else { return };
+                if std::mem::take(&mut self.sync_used) {
+                    return;
+                }
                 let msg = if down.elapsed().as_secs_f64() >= midi_profiles::SYNC_HOLD_SECS {
                     crate::actions::claim_master(deck)
                 } else {
@@ -711,6 +940,16 @@ impl State {
             (LoopDouble, Input::Down) => self.resize_loop(deck, 2.0),
             (Slip, Input::Down) => self.say(Event::Status(crate::actions::toggle_slip(deck))),
             (Quantize, Input::Down) => self.say(Event::Status(crate::actions::toggle_quantize(deck))),
+            (SlipOrQuantize, Input::Down) => self.slip_down = Some(Instant::now()),
+            (SlipOrQuantize, Input::Up) => {
+                let Some(down) = self.slip_down.take() else { return };
+                let msg = if down.elapsed().as_secs_f64() >= midi_profiles::SYNC_HOLD_SECS {
+                    crate::actions::toggle_quantize(deck)
+                } else {
+                    crate::actions::toggle_slip(deck)
+                };
+                self.say(Event::Status(msg));
+            }
             (PitchCoarse, Input::Value(v)) => self.pitch_coarse = v,
             // The fine half follows the coarse one: the fader's whole
             // position is known once it's in.
@@ -735,12 +974,32 @@ impl State {
                     self.pitch_set = Some(deck.tempo_fader().0);
                 }
             }
+            // A knob turned endlessly: from wherever the tempo is, a 7-bit
+            // tempo fader's step a click.
+            (TempoStep, Input::Value(v)) => {
+                let (tempo, range) = deck.tempo_fader();
+                let holding = self.pitch_set.is_some_and(|set| (set - tempo).abs() < 1e-9);
+                let ticks = relative(v);
+                let fast = self.clicks.is_some() && self.tempo_clicks.fast(Instant::now());
+                let steps = if fast { ticks * FAST_TEMPO_STEPS } else { ticks };
+                if deck.set_tempo_exact(tempo + steps * 2.0 * range.percent() / 127.0) && holding {
+                    self.pitch_set = Some(deck.tempo_fader().0);
+                }
+            }
             // Adjusting a loop's out point (Loop Out pressed while
             // looping), the jog moves it, as on a CDJ.
             // Without Shift for bigger steps (see `fast_jog_search`), they
-            // grow with how fast it turns instead.
+            // grow with how fast it turns instead: spun fast, ×10 as Shift
+            // would, on a controller sending a click at a time.
             (Jog, Input::Value(v)) if deck.is_adjusting_loop() => {
-                let steps = if self.fast_jog_search { accelerated(relative(v)) } else { relative(v) };
+                let ticks = relative(v);
+                let steps = if self.clicks.is_some() {
+                    if self.fast_jog(ticks) { ticks * JOG_SHIFT_FACTOR } else { ticks }
+                } else if self.fast_jog_search {
+                    accelerated(ticks)
+                } else {
+                    ticks
+                };
                 deck.adjust_loop(steps * JOG_PAUSED_FRAMES);
             }
             (JogSearch, Input::Value(v)) if deck.is_adjusting_loop() => {
@@ -819,6 +1078,12 @@ impl State {
                 }
             }
             (Start, Input::Down) if !deck.is_playing() && deck.has_track() => deck.play_pause(),
+            (PlayPauseAll, Input::Down) => {
+                let any = deck.is_playing() || (self.any_playing)();
+                if deck.is_playing() == any && (any || deck.has_track()) {
+                    deck.play_pause();
+                }
+            }
             (PadMode(mode), Input::Up) => {
                 self.modes_held.retain(|&m| m != mode);
                 if mode == self::PadMode::HotCue {
@@ -833,7 +1098,7 @@ impl State {
                 self.modes_held = others_held.iter().copied().chain([mode]).collect();
                 // Hot Cue's and Beatjump's together: the sampler's.
                 let pair = midi_profiles::SAMPLER_MODE_PAIR;
-                if pair.contains(&mode) && others_held.iter().any(|m| m != &mode && pair.contains(m)) {
+                if self.sampler_pair && pair.contains(&mode) && others_held.iter().any(|m| m != &mode && pair.contains(m)) {
                     // Already the sampler's: the other page.
                     deck.pad_page = match self.held_from {
                         (self::PadMode::Sampler, page) => 1 - page.min(1),
@@ -868,24 +1133,51 @@ impl State {
                 }
                 deck.pad_mode = mode;
                 deck.pad_page = 0;
-                self.say(Event::Status(match mode {
-                    self::PadMode::HotCue => "Pads: hot cues",
-                    self::PadMode::AutoLoop => "Pads: auto loops of 1, 2, 4 and 8 beats",
-                    self::PadMode::Roll => "Pads: rolls of 1/4, 1/2, 1 and 2 beats",
-                    self::PadMode::BeatJump => "Pads: beatjump -4, -1, +1 and +4 beats",
-                    self::PadMode::Sampler => "Pads: sampler",
-                }));
+                self.say(Event::Status(pad_mode_status(mode)));
             }
-            (Pad(i), input) => self.pad(deck, usize::from(i).min(3), input),
+            (NextPadMode, Input::Down) => self.next_mode_down = Some(Instant::now()),
+            (NextPadMode, Input::Up) if self.next_mode_down.is_some() => {
+                let held = self.next_mode_down.take().is_some_and(|at| at.elapsed().as_secs_f64() >= midi_profiles::SYNC_HOLD_SECS);
+                deck.pad_delete = false;
+                if held {
+                    deck.pad_page = 1 - deck.pad_page.min(1);
+                    self.say(Event::Status(if deck.pad_page == 1 { "Pads: second page" } else { "Pads: first page" }));
+                } else {
+                    use self::PadMode::*;
+                    deck.pad_mode = match deck.pad_mode {
+                        HotCue => AutoLoop,
+                        AutoLoop => Roll,
+                        Roll => BeatJump,
+                        BeatJump => Sampler,
+                        Sampler => HotCue,
+                    };
+                    deck.pad_page = 0;
+                    self.say(Event::Status(pad_mode_status(deck.pad_mode)));
+                }
+            }
+            (Pad(i), input) => self.pad(deck, usize::from(i).min(7), input),
             _ => {}
         }
     }
 
-    /// Whether a jog step of `ticks` searches: it's a big one, or one
-    /// came just before.
+    /// Whether a jog step of `ticks` searches: it's a big one, or the
+    /// last of [`FAST_CLICKS`] come quickly, or one came just before.
     fn fast_jog(&mut self, ticks: f64) -> bool {
-        let now = Instant::now();
-        if ticks.abs() >= FAST_JOG_STEPS {
+        self.fast_jog_at(ticks, Instant::now())
+    }
+
+    fn fast_jog_at(&mut self, ticks: f64, now: Instant) -> bool {
+        let fast = match &mut self.clicks {
+            Some(clicks) => {
+                clicks.push_back(now);
+                while clicks.front().is_some_and(|&at| now.duration_since(at) > FAST_CLICK_WINDOW) {
+                    clicks.pop_front();
+                }
+                clicks.len() >= FAST_CLICKS
+            }
+            None => ticks.abs() >= FAST_JOG_STEPS,
+        };
+        if fast {
             self.searching_until = Some(now + FAST_JOG_HOLD);
         }
         self.searching_until.is_some_and(|until| now < until)
@@ -894,7 +1186,7 @@ impl State {
     /// Pad `i` pressed or let go, doing what the deck's pad mode says. In
     /// Hot Cue mode the pads are memory pads, which are `midi.rs`'s.
     fn pad(&mut self, deck: &mut Deck, i: usize, input: Input) {
-        let page = usize::from(deck.pad_page.min(1));
+        let (page, i) = midi_profiles::pad_on_page(i, deck.pad_page);
         match deck.pad_mode {
             PadMode::HotCue if deck.pad_delete => self.act(deck, DeckControl::DeleteMemory((i + 4 * page) as u8), input),
             PadMode::HotCue => {}
@@ -1008,6 +1300,60 @@ mod tests {
             .collect();
         assert_eq!(decode(&[0xB0, 18, 90], &controls, false), Some((DeckControl::TempoFine, Input::Value(90))));
         assert_eq!(decode(&[0xB0, 18, 0], &controls, false), Some((DeckControl::TempoFine, Input::Value(0))), "not a release");
+    }
+
+    #[test]
+    fn an_endless_tempo_knob_moves_the_tempo_from_wherever_it_is() {
+        let mut deck = click_deck();
+        let mut state = State::default();
+        deck.set_tempo(3.0);
+        let (at, range) = deck.tempo_fader();
+        let step = 2.0 * range.percent() / 127.0;
+        state.act(&mut deck, DeckControl::TempoStep, Input::Value(1));
+        assert!((deck.tempo_fader().0 - at - step).abs() < 1e-9, "a click right: a fader's step up, from 3%");
+        state.act(&mut deck, DeckControl::TempoStep, Input::Value(127));
+        state.act(&mut deck, DeckControl::TempoStep, Input::Value(127));
+        assert!((deck.tempo_fader().0 - at + step).abs() < 1e-9, "two left: one below where it was");
+    }
+
+    #[test]
+    fn one_button_steps_through_the_pad_modes_and_held_turns_the_page() {
+        let mut deck = Deck::new(48_000);
+        let mut state = State::default();
+        let press = |state: &mut State, deck: &mut Deck| {
+            state.act(deck, DeckControl::NextPadMode, Input::Down);
+            state.act(deck, DeckControl::NextPadMode, Input::Up);
+            deck.pad_mode
+        };
+        assert_eq!(press(&mut state, &mut deck), PadMode::AutoLoop);
+        assert_eq!(press(&mut state, &mut deck), PadMode::Roll);
+        assert_eq!(press(&mut state, &mut deck), PadMode::BeatJump);
+        assert_eq!(press(&mut state, &mut deck), PadMode::Sampler);
+        state.act(&mut deck, DeckControl::NextPadMode, Input::Down);
+        state.next_mode_down = Some(Instant::now() - std::time::Duration::from_millis(600));
+        state.act(&mut deck, DeckControl::NextPadMode, Input::Up);
+        assert_eq!((deck.pad_mode, deck.pad_page), (PadMode::Sampler, 1), "held: the second page");
+        assert_eq!((press(&mut state, &mut deck), deck.pad_page), (PadMode::HotCue, 0), "and round again");
+        state.act(&mut deck, DeckControl::NextPadMode, Input::Up);
+        assert_eq!(deck.pad_mode, PadMode::HotCue, "a release alone does nothing");
+    }
+
+    #[test]
+    fn mode_pads_show_their_mode_in_its_colour() {
+        use odj_core::smc_pad::colour::*;
+        let mut deck = Deck::new(48_000);
+        let snap = deck.snapshot();
+        assert_eq!(mode_pad_value(1, 0, &snap, None), dim(BLUE), "hot cues, none stored");
+        deck.pad_mode = PadMode::Sampler;
+        let snap = deck.snapshot();
+        let pads = "o-*-oooo--------";
+        assert_eq!(mode_pad_value(1, 0, &snap, Some(pads)), dim(CYAN), "a sample there");
+        assert_eq!(mode_pad_value(1, 1, &snap, Some(pads)), OFF, "nothing there");
+        assert_eq!(mode_pad_value(1, 2, &snap, Some(pads)), bright(CYAN), "playing");
+        assert_eq!(mode_pad_value(2, 0, &snap, Some(pads)), dim(CYAN), "deck 2's are sampler pads 5-8");
+        assert_eq!(mode_pad_value(1, 0, &snap, None), OFF, "odj-sampler not running");
+        deck.pad_mode = PadMode::BeatJump;
+        assert_eq!(mode_pad_value(1, 0, &deck.snapshot(), None), dim(PURPLE));
     }
 
     #[test]
@@ -1586,6 +1932,242 @@ mod tests {
         assert_eq!((deck.pad_mode, deck.pad_page, deck.pad_delete), (PadMode::HotCue, 1, false), "memories 5-8");
         press(&mut state, &mut deck, PadMode::Roll);
         assert_eq!((deck.pad_mode, deck.pad_page), (PadMode::Roll, 0), "another mode starts on its first page");
+    }
+
+    #[test]
+    fn slip_tapped_is_slip_and_held_is_quantize() {
+        let mut deck = click_deck();
+        let mut state = State::default();
+        let (slip, quantize) = (deck.snapshot().slip, deck.snapshot().quantize);
+        state.act(&mut deck, DeckControl::SlipOrQuantize, Input::Down);
+        assert_eq!(deck.snapshot().slip, slip, "nothing until let go");
+        state.act(&mut deck, DeckControl::SlipOrQuantize, Input::Up);
+        assert_eq!((deck.snapshot().slip, deck.snapshot().quantize), (!slip, quantize), "tapped: slip");
+        state.act(&mut deck, DeckControl::SlipOrQuantize, Input::Down);
+        state.slip_down = Some(Instant::now() - std::time::Duration::from_secs(1)); // held a while
+        state.act(&mut deck, DeckControl::SlipOrQuantize, Input::Up);
+        assert_eq!((deck.snapshot().slip, deck.snapshot().quantize), (!slip, !quantize), "held: quantize");
+    }
+
+    #[test]
+    fn play_with_sync_held_stutters_and_sync_does_nothing_let_go() {
+        let mut deck = click_deck();
+        let mut state = State::default();
+        let cue = deck.snapshot().cue;
+        deck.step_paused(75.0 * 5.0);
+        state.act(&mut deck, DeckControl::SyncOrMaster, Input::Down);
+        state.act(&mut deck, DeckControl::PlayOrStart, Input::Down);
+        state.act(&mut deck, DeckControl::PlayOrStart, Input::Up);
+        let snap = deck.snapshot();
+        assert!(snap.playing || snap.sync.waiting, "playing");
+        assert!((snap.pos - cue).abs() < 48_000.0 * 0.5, "from the cue point: {} vs {cue}", snap.pos);
+        state.act(&mut deck, DeckControl::SyncOrMaster, Input::Up);
+        let snap = deck.snapshot();
+        assert!(!snap.sync.synced && !snap.sync.master, "Sync let go: no sync, no master");
+        assert!(!state.sync_used, "the next press of Sync is Sync again");
+    }
+
+    #[test]
+    fn play_with_cue_held_plays_from_the_start() {
+        let mut deck = click_deck();
+        let mut state = State::default();
+        deck.step_paused(75.0 * 5.0);
+        state.act(&mut deck, DeckControl::Cue, Input::Down);
+        state.act(&mut deck, DeckControl::PlayOrStart, Input::Down);
+        state.act(&mut deck, DeckControl::PlayOrStart, Input::Up);
+        state.act(&mut deck, DeckControl::Cue, Input::Up);
+        let snap = deck.snapshot();
+        assert!(snap.playing || snap.sync.waiting, "playing, Cue let go and all");
+        assert!(snap.pos < 48_000.0, "from the start: {}", snap.pos);
+        state.act(&mut deck, DeckControl::PlayOrStart, Input::Down);
+        assert!(!deck.is_playing(), "Cue not held: play / pause");
+    }
+
+    #[test]
+    fn an_endless_tempo_knob_spun_takes_bigger_steps() {
+        let mut deck = click_deck();
+        let mut state = State { clicks: Some(Default::default()), ..State::default() };
+        let (start, range) = deck.tempo_fader();
+        let step = 2.0 * range.percent() / 127.0;
+        state.act(&mut deck, DeckControl::TempoStep, Input::Value(1));
+        assert!((deck.tempo_fader().0 - start - step).abs() < 1e-9, "a click, slowly");
+        state.act(&mut deck, DeckControl::TempoStep, Input::Value(1));
+        state.act(&mut deck, DeckControl::TempoStep, Input::Value(1));
+        let before = deck.tempo_fader().0;
+        state.act(&mut deck, DeckControl::TempoStep, Input::Value(1));
+        assert!((deck.tempo_fader().0 - before - FAST_TEMPO_STEPS * step).abs() < 1e-9, "spun: bigger steps");
+        // Its own clicks: the jog's don't count.
+        let mut state = State { clicks: Some(Default::default()), ..State::default() };
+        for _ in 0..3 {
+            state.act(&mut deck, DeckControl::Jog, Input::Value(1));
+        }
+        let before = deck.tempo_fader().0;
+        state.act(&mut deck, DeckControl::TempoStep, Input::Value(127));
+        assert!((deck.tempo_fader().0 - before + step).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_sync_pad_shows_the_beatmatch_guide_while_not_synced() {
+        use odj_core::smc_pad::colour::{BLUE, CYAN, GREEN, RED, bright, dim};
+        let mut snap = click_deck().snapshot();
+        assert_eq!(sync_guide_value(&snap, None, true), dim(BLUE), "nothing to match: a Sync pad");
+        assert_eq!(sync_guide_value(&snap, Some(1.02), true), bright(RED), "slower: speed up");
+        assert_eq!(sync_guide_value(&snap, Some(0.98), true), bright(CYAN), "faster: slow down");
+        snap.sync.phase = Some((2, 0.0));
+        assert_eq!(sync_guide_value(&snap, Some(1.0), false), bright(GREEN), "matched, in phase: steady");
+        snap.sync.phase = Some((2, 0.25));
+        assert_eq!(sync_guide_value(&snap, Some(1.0), true), bright(GREEN), "beats apart: blinking");
+        assert_eq!(sync_guide_value(&snap, Some(1.0), false), dim(GREEN));
+        snap.sync.synced = true;
+        assert_eq!(sync_guide_value(&snap, Some(1.02), true), bright(BLUE), "synced: sync does it");
+        snap.sync.master = true;
+        assert_eq!(sync_guide_value(&snap, None, false), dim(BLUE), "master: blinking");
+    }
+
+    #[test]
+    fn the_cue_pad_flashes_the_other_decks_beats_while_matching() {
+        use odj_core::smc_pad::colour::{ORANGE, bright, dim};
+        let mut snap = click_deck().snapshot();
+        let beat = 48_000.0 / 2.0;
+        let first = snap.grid.as_ref().map(|g| g.anchor).unwrap_or(0.0);
+        snap.playing = true;
+        snap.pos = first + 2.0 * beat + 0.3 * beat;
+        assert_eq!(cue_beat_value(&snap, None), dim(ORANGE), "nothing to match: a Cue pad, off while playing");
+        // This deck a quarter of a beat ahead: the other's beat just came.
+        snap.sync.phase = Some((2, 0.25));
+        assert_eq!(cue_beat_value(&snap, Some(1.0)), bright(ORANGE), "the other deck's beat");
+        assert_eq!(play_beat_value(&snap), odj_core::smc_pad::colour::bright(odj_core::smc_pad::colour::GREEN), "not this one's");
+        snap.sync.phase = Some((2, -0.4));
+        assert_eq!(cue_beat_value(&snap, Some(1.0)), dim(ORANGE), "between the other's beats");
+        snap.sync.phase = Some((2, 0.0));
+        snap.pos = first + 2.0 * beat + 0.05 * beat;
+        assert_eq!(cue_beat_value(&snap, Some(1.0)), bright(ORANGE), "in phase: with Play's");
+        assert_eq!(play_beat_value(&snap), odj_core::smc_pad::colour::bright(odj_core::smc_pad::colour::WHITE));
+        snap.playing = false;
+        assert_eq!(cue_beat_value(&snap, Some(1.0)), dim(ORANGE), "paused off the cue: a Cue pad");
+    }
+
+    #[test]
+    fn the_play_pad_flashes_white_on_the_beat() {
+        use odj_core::smc_pad::colour::{GREEN, WHITE, bright, dim};
+        let mut deck = click_deck();
+        assert_eq!(play_beat_value(&deck.snapshot()), dim(GREEN), "paused");
+        deck.play_pause();
+        let mut snap = deck.snapshot();
+        snap.playing = true;
+        let beat = 48_000.0 / 2.0;
+        let first = snap.grid.as_ref().map(|g| g.anchor).unwrap_or(0.0);
+        snap.pos = first + 2.0 * beat + 0.05 * beat;
+        assert_eq!(play_beat_value(&snap), bright(WHITE), "just on a beat");
+        snap.pos = first + 2.0 * beat + 0.5 * beat;
+        assert_eq!(play_beat_value(&snap), bright(GREEN), "between beats");
+        snap.grid = None;
+        snap.pos = first + 2.0 * beat + 0.05 * beat;
+        assert_eq!(play_beat_value(&snap), bright(GREEN), "no beat grid: steady");
+    }
+
+    #[test]
+    fn a_click_at_a_time_jog_adjusts_a_loop_ten_times_as_far_spun() {
+        let mut deck = click_deck();
+        let mut state = State { fast_jog_search: true, clicks: Some(Default::default()), ..State::default() };
+        assert!(deck.auto_loop(4.0));
+        state.act(&mut deck, DeckControl::LoopOut, Input::Down);
+        let snap = deck.snapshot();
+        assert_eq!(snap.loop_adjust, Some(LoopEdge::Out));
+        let end = |deck: &Deck| deck.snapshot().loop_out.unwrap();
+        // A click of half a CD frame: 48000 / 150 samples.
+        let click = 48_000.0 / 150.0;
+        let before = end(&deck);
+        state.act(&mut deck, DeckControl::Jog, Input::Value(1));
+        assert!((end(&deck) - before - click).abs() < 1e-6, "one click, slowly");
+        // The clicks come quickly now: the fourth within 120 ms is ×10.
+        state.act(&mut deck, DeckControl::Jog, Input::Value(1));
+        state.act(&mut deck, DeckControl::Jog, Input::Value(1));
+        let before = end(&deck);
+        state.act(&mut deck, DeckControl::Jog, Input::Value(1));
+        assert!((end(&deck) - before - 10.0 * click).abs() < 1e-6, "spun: ×10");
+        let before = end(&deck);
+        state.act(&mut deck, DeckControl::Jog, Input::Value(127));
+        assert!((end(&deck) + 10.0 * click - before).abs() < 1e-6, "back, still spinning");
+
+        // The pad of the end adjusted blinks; the other's steady.
+        let snap = deck.snapshot();
+        assert!(lit(DeckLight::LoopIn, &snap, None) && lit(DeckLight::LoopOut, &snap, None), "lit while looping");
+        deck.reloop_exit();
+        assert!(!lit(DeckLight::LoopOut, &deck.snapshot(), None));
+    }
+
+    #[test]
+    fn a_click_at_a_time_encoder_searches_when_the_clicks_come_quickly() {
+        let mut state = State { fast_jog_search: true, clicks: Some(Default::default()), ..State::default() };
+        let start = Instant::now();
+        let ms = |n: u64| start + std::time::Duration::from_millis(n);
+        // Turned slowly, a click every 50 ms: bends.
+        assert!((0..6).all(|i| !state.fast_jog_at(1.0, ms(i * 50))), "slowly: bends");
+        // Spun: the fourth click within 120 ms searches, and on.
+        let spin = ms(1000);
+        assert!(!state.fast_jog_at(1.0, spin));
+        assert!(!state.fast_jog_at(1.0, spin + std::time::Duration::from_millis(20)));
+        assert!(!state.fast_jog_at(1.0, spin + std::time::Duration::from_millis(40)));
+        assert!(state.fast_jog_at(1.0, spin + std::time::Duration::from_millis(60)), "fast: searches");
+        assert!(state.fast_jog_at(-1.0, spin + std::time::Duration::from_millis(200)), "still, just after");
+        assert!(!state.fast_jog_at(1.0, spin + std::time::Duration::from_millis(700)), "slow again: bends");
+        // One click of a size the Zero sends spun is still one click here.
+        let mut state = State { fast_jog_search: true, clicks: Some(Default::default()), ..State::default() };
+        assert!(!state.fast_jog_at(20.0, ms(0)));
+        let mut zero = State { fast_jog_search: true, ..State::default() };
+        assert!(zero.fast_jog_at(20.0, ms(0)), "the Zero: by size");
+    }
+
+    #[test]
+    fn play_all_pauses_every_deck_while_any_plays_and_plays_them_while_none_does() {
+        let mut deck = click_deck();
+        let mut state = State::default();
+        let press = |state: &mut State, deck: &mut Deck| {
+            state.act(deck, DeckControl::PlayPauseAll, Input::Down);
+            state.act(deck, DeckControl::PlayPauseAll, Input::Up);
+        };
+        press(&mut state, &mut deck);
+        assert!(deck.is_playing(), "none playing: play");
+        press(&mut state, &mut deck);
+        assert!(!deck.is_playing(), "this one playing: pause");
+
+        state.any_playing = || true;
+        press(&mut state, &mut deck);
+        assert!(!deck.is_playing(), "another deck playing: stays paused, to pause them all");
+        state.any_playing = || false;
+        press(&mut state, &mut deck);
+        assert!(deck.is_playing());
+        state.any_playing = || true;
+        press(&mut state, &mut deck);
+        assert!(!deck.is_playing(), "playing with others: pauses with them");
+
+        let mut empty = Deck::new(48_000);
+        state.any_playing = || false;
+        press(&mut state, &mut empty);
+        assert!(!empty.is_playing(), "no track: nothing to play");
+    }
+
+    #[test]
+    fn without_the_sampler_pair_hot_cue_and_beatjump_are_only_modes() {
+        let mut deck = click_deck();
+        let mut state = State { sampler_pair: false, ..State::default() };
+        let press = |state: &mut State, deck: &mut Deck, mode| {
+            state.act(deck, DeckControl::PadMode(mode), Input::Down);
+            state.act(deck, DeckControl::PadMode(mode), Input::Up);
+        };
+        press(&mut state, &mut deck, PadMode::BeatJump);
+        press(&mut state, &mut deck, PadMode::BeatJump);
+        assert_eq!((deck.pad_mode, deck.pad_page), (PadMode::BeatJump, 1), "twice: the second page still");
+        state.mode_pressed = None;
+        state.act(&mut deck, DeckControl::PadMode(PadMode::BeatJump), Input::Down);
+        state.act(&mut deck, DeckControl::PadMode(PadMode::HotCue), Input::Down);
+        assert_eq!((deck.pad_mode, deck.pad_page, deck.pad_delete), (PadMode::HotCue, 0, false), "the pair: the last one's mode");
+        state.act(&mut deck, DeckControl::PadMode(PadMode::HotCue), Input::Up);
+        state.act(&mut deck, DeckControl::PadMode(PadMode::BeatJump), Input::Up);
+        state.mode_pressed = None; // a while later
+        state.act(&mut deck, DeckControl::PadMode(PadMode::HotCue), Input::Down);
+        assert!(deck.pad_delete, "held in Hot Cue: the pads still delete");
     }
 
     #[test]

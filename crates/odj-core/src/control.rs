@@ -50,6 +50,13 @@ impl Drop for Control {
     }
 }
 
+/// The role odj-mixer holds while deck `deck` is on the headphones, for
+/// a deck lighting its controller's headphone cue button itself
+/// (`crate::midi_profiles::DeckLight::HeadphoneCue`).
+pub fn cued_role(deck: u8) -> String {
+    format!("cued-deck-{deck}")
+}
+
 /// Whether any process currently has `Control::open(role)` bound in the
 /// shared directory — odj-player's and odj-sampler's way of asking "is
 /// a mixer running?" without any protocol to speak to find out.
@@ -63,17 +70,41 @@ fn any_running_in(dir: &Path, role: &str) -> bool {
     entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) && !is_stale(&e.path()))
 }
 
-fn default_dir() -> PathBuf {
+/// Every role starting with `prefix` that some process has open, with
+/// that process's id — several processes can have the same role open.
+pub fn running(prefix: &str) -> Vec<(String, u32)> {
+    running_in(&default_dir(), prefix)
+}
+
+pub(crate) fn running_in(dir: &Path, prefix: &str) -> Vec<(String, u32)> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (role, pid) = name.strip_prefix(prefix).map(|_| name.rsplit_once('-'))??;
+            let pid = pid.parse().ok()?;
+            (!is_stale(&e.path())).then(|| (role.to_string(), pid))
+        })
+        .collect()
+}
+
+pub(crate) fn default_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) => PathBuf::from(dir).join("odj/control"),
         None => std::env::temp_dir().join(format!("odj-{}/control", unsafe { libc::getuid() })),
     }
 }
 
-/// A socket file nobody is bound to any more.
+/// A socket file nobody is bound to any more. Without blocking: nobody
+/// reads what's sent to a marker, so once its queue is full a send
+/// would wait forever.
 fn is_stale(path: &Path) -> bool {
     UnixDatagram::unbound()
-        .and_then(|s| s.send_to(&[], path))
+        .and_then(|s| {
+            s.set_nonblocking(true)?;
+            s.send_to(&[], path)
+        })
         .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
 }
 
@@ -98,6 +129,28 @@ mod tests {
             assert!(!any_running_in(&dir, "player"), "a different role isn't satisfied by this one");
         }
         assert!(!any_running_in(&dir, "mixer"), "dropping it removes the marker");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn running_lists_each_process_holding_a_role() {
+        let dir = temp_dir("running");
+        let _a = Control::open_in(&dir, "smc-pad-0.deck-2").unwrap();
+        let _b = Control::open_in(&dir, "smc-pad-0~deck-2").unwrap();
+        let _c = Control::open_in(&dir, "mixer").unwrap();
+        let mut seen = running_in(&dir, "smc-pad-");
+        seen.sort();
+        let me = std::process::id();
+        assert_eq!(seen, [("smc-pad-0.deck-2".to_string(), me), ("smc-pad-0~deck-2".to_string(), me)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_marker_probed_over_and_over_is_never_waited_on() {
+        let dir = temp_dir("probed");
+        let _mixer = Control::open_in(&dir, "mixer").unwrap();
+        // More than any socket queue holds: nothing reads them.
+        assert!((0..2000).all(|_| any_running_in(&dir, "mixer")));
         let _ = fs::remove_dir_all(&dir);
     }
 

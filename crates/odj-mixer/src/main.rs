@@ -106,8 +106,8 @@ fn main() -> Result<()> {
 /// Picks the main output (`Settings.mixer_output`, or
 /// [`devices::fallback_output`] if it's unset or unplugged) and a MIDI controller, then runs
 /// [`ui::run`] until it quits. The controller: exactly one *known*
-/// one (has at least one mapping in `Settings.mixer_midi_controllers`
-/// already — see `ui::bind_knob`) currently plugged in needs no
+/// one (with a built-in mapping, or at least one in
+/// `Settings.mixer_midi_controllers` already — see `ui::bind_knob`) currently plugged in needs no
 /// picker at all; more than one known one present uses whichever
 /// `Settings.mixer_midi_last` names, or the first by name if the
 /// last-used one isn't among them (forgotten, or this is simply the
@@ -209,16 +209,12 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
         .collect();
     // A controller with a built-in mapping (`odj_core::midi_profiles`)
     // comes with its knobs already mapped — known, so picked without
-    // asking, and no walkthrough for what it already covers.
-    let mut seeded = false;
-    for (_, name) in &present {
-        seeded |= midi::seed_built_in(&mut settings, name);
-    }
-    if seeded {
+    // asking, and no walkthrough for what it already covers. Copies of
+    // those an older odj-mixer saved come out first.
+    if midi::drop_saved_built_in(&mut settings) {
         let _ = odj_core::memory::save_settings(&settings);
     }
-    let mut known_present: Vec<&(String, String)> =
-        present.iter().filter(|(_, name)| settings.mixer_midi_controllers.contains_key(name)).collect();
+    let mut known_present: Vec<&(String, String)> = present.iter().filter(|(_, name)| midi::has_knobs(&settings, name)).collect();
     known_present.sort_by(|a, b| a.1.cmp(&b.1));
     let chosen = if known_present.len() == 1 {
         Some(known_present[0].clone())
@@ -247,7 +243,7 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
     // actually creates one, the first time something's mapped on it.
     let knobs = match &controller {
         Some(name) => {
-            let knobs = settings.mixer_midi_controllers.get(name).cloned().unwrap_or_default();
+            let knobs = midi::knobs(&settings, name);
             settings.mixer_midi_last = Some(name.clone());
             let _ = odj_core::memory::save_settings(&settings);
             knobs
@@ -274,7 +270,7 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
     // walkthrough — once it has *any* mapping, anything left unmapped is
     // Settings' job (MIDI tab, C), not something to ask about on every
     // single start.
-    if midi_conn.is_some() && knobs.is_empty() {
+    if midi_conn.is_some() && !controller.as_deref().is_some_and(|name| midi::has_knobs(&settings, name)) {
         // Already-running decks need a moment to be scanned before
         // deciding what's left unmapped — the common case is starting
         // odj-mixer with decks already up, wanting to map them right
@@ -351,6 +347,9 @@ pub(crate) fn dispatch(target: &str, t: f32, routing: &Mutex<Routing>) {
 pub(crate) fn current(target: &str, routing: &Mutex<Routing>) -> Option<f32> {
     if target == midi::MASTER {
         return Some(routing::Param::Volume.knob_position(routing.lock().unwrap_or_else(|e| e.into_inner()).master()));
+    }
+    if target == midi::CROSSFADER {
+        return Some(routing.lock().unwrap_or_else(|e| e.into_inner()).crossfader());
     }
     let target = midi::parse_target(target)?;
     let value = routing.lock().unwrap_or_else(|e| e.into_inner()).get_param(&target.input, target.param)?;

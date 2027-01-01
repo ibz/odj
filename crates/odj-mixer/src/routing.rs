@@ -72,13 +72,19 @@ impl Param {
             return min + t * (max - min);
         }
         const MIDDLE: f32 = 64.0 / 127.0;
-        // A step either side of the middle is the middle too: a knob
-        // without a centre click (the Zero SL MkII's pots) can't easily
-        // be left on exactly 64.
-        if (t * 127.0 - 64.0).abs() <= 1.0 && self != Param::Trim {
+        if self.in_dead_zone(t) {
             return neutral;
         }
         if t < MIDDLE { min + t / MIDDLE * (neutral - min) } else { neutral + (t - MIDDLE) / (1.0 - MIDDLE) * (max - neutral) }
+    }
+
+    /// Whether a MIDI knob at `t` is close enough to the middle to be
+    /// the middle ([`knob_value`](Self::knob_value)'s neutral): a step
+    /// either side of it, as a knob without a centre click (the Zero SL
+    /// MkII's pots) can't easily be left on exactly 64. Not Volume's or
+    /// Trim's.
+    pub fn in_dead_zone(self, t: f32) -> bool {
+        !matches!(self, Param::Volume | Param::Trim) && (t * 127.0 - 64.0).abs() <= 1.0
     }
 
     /// Where a MIDI knob would be for `value`: the inverse of

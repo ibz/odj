@@ -1,9 +1,9 @@
 //! Built-in mappings for known MIDI controllers: a controller recognized
 //! by name gets its knobs and pads mapped without learning anything.
-//! Each app turns these into its own mappings — odj-mixer seeds a deck's
-//! Volume/EQ from [`mixer_knobs`], odj-player seeds a deck's memory pads
-//! from [`deck_pads`] — and from then on they're ordinary saved mappings,
-//! editable and forgettable like any learned one. A controller that's
+//! Each app turns these into its own mappings — odj-mixer maps a deck's
+//! Volume/EQ from [`mixer_knobs`], odj-player a deck's memory pads from
+//! [`deck_pads`] — editable like any learned one, with only what the
+//! user changes saved on top: the built-in ones themselves never are. A controller that's
 //! also a sound card names its master out too ([`audio_output`]). Its
 //! deck sections' other
 //! controls ([`deck_controls`]), and its lights and meters
@@ -32,13 +32,14 @@ pub enum MixerControl {
     Filter,
 }
 
-/// How much of the built-in mixer mappings there is: raised whenever a
-/// profile's mixer side gains something, so a controller already set up
-/// gets what's new — and only that — the next time odj-mixer sees it.
-/// 1: Volume and EQ. 2: Trim, Filter and the crossfader. 3: the
+/// How many versions of the built-in mixer mappings there have been.
+/// odj-mixer used to save them into the settings, version by version,
+/// and now takes those saved copies back out (see [`mixer_knobs_moved`]
+/// for where knobs were before). 1: Volume and EQ. 2: Trim, Filter and the crossfader. 3: the
 /// sampler's volume and the master volume. 4: the Zero's EQ pots as Low,
-/// Mid, High (see [`mixer_knobs_moved`]).
-pub const MIXER_PROFILE_VERSION: u32 = 4;
+/// Mid, High (see [`mixer_knobs_moved`]). 5: the SMC-PAD's knobs a
+/// column per deck.
+pub const MIXER_PROFILE_VERSION: u32 = 5;
 
 /// The built-in mixer knobs `name` had before [`MIXER_PROFILE_VERSION`]
 /// `version`, that moved then: `(deck, control, where it was)`. A saved
@@ -54,6 +55,22 @@ pub fn mixer_knobs_moved(name: &str, version: u32) -> Vec<(u8, MixerControl, Mid
                 [(deck, MixerControl::High, cc(zero::POTS + c)), (deck, MixerControl::Low, cc(zero::POTS + c + 2))]
             })
             .collect(),
+        // Version 5: deck 1 had knobs 1–4 and deck 2 knobs 5–8, bank A
+        // High, Mid, Low, Filter and bank B Volume, Trim.
+        Some(Profile::SmcPad) if version == 5 => [1, 2]
+            .into_iter()
+            .flat_map(|deck| {
+                let cc = |n| MidiKey::from_message(0xB0, crate::smc_pad::KNOB_CC + (deck - 1) * 4 + n);
+                [
+                    (deck, MixerControl::High, cc(0)),
+                    (deck, MixerControl::Mid, cc(1)),
+                    (deck, MixerControl::Low, cc(2)),
+                    (deck, MixerControl::Filter, cc(3)),
+                    (deck, MixerControl::Volume, cc(8)),
+                    (deck, MixerControl::Trim, cc(9)),
+                ]
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -62,6 +79,13 @@ pub fn mixer_knobs_moved(name: &str, version: u32) -> Vec<(u8, MixerControl, Mid
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeckControl {
     Play,
+    /// Play / pause; while Cue's held down, play from the start of the
+    /// track instead, and while Sync ([`DeckControl::SyncOrMaster`]) is,
+    /// a stutter: from the cue point.
+    PlayOrStart,
+    /// Slip on or off, tapped; held [`SYNC_HOLD_SECS`], quantize on or off
+    /// instead. Acts on being let go.
+    SlipOrQuantize,
     Cue,
     Sync,
     /// Make this deck the one synced decks follow.
@@ -98,6 +122,10 @@ pub enum DeckControl {
     /// A second fader fine-tuning [`Tempo`](Self::Tempo)'s: from one of its
     /// steps down (0) to one up (127), nothing in the middle (64).
     TempoFine,
+    /// A knob turned endlessly, moving the tempo from wherever it is:
+    /// two's complement steps, each one 1/127 of the tempo range's whole
+    /// span (as a 7-bit tempo fader's step).
+    TempoStep,
     /// A relative jog wheel: 1 (clockwise) or 127 (anticlockwise) per tick.
     Jog,
     /// The jog wheel with Shift held: searches through the track.
@@ -151,6 +179,10 @@ pub enum DeckControl {
     ExitLoop,
     /// Play, if paused with a track: a Play button every deck hears.
     Start,
+    /// A Play button every deck hears that toggles them all: while any
+    /// deck plays (`crate::control`'s `playing` markers), pause; while
+    /// none does, play, if with a track.
+    PlayPauseAll,
     /// Pad n (0-based) of a controller whose pads send the same notes in
     /// every mode: what it does is the deck's [`PadMode`]'s.
     Pad(u8),
@@ -158,6 +190,11 @@ pub enum DeckControl {
     /// quickly ([`DOUBLE_PRESS_SECS`]) while they're in it, their other
     /// page of four.
     PadMode(PadMode),
+    /// A button stepping the deck's pads through the modes, from Hot Cue
+    /// to Sampler and round again; held for [`SYNC_HOLD_SECS`] and let
+    /// go, their other page of four instead — on a controller with one
+    /// button for all of them.
+    NextPadMode,
 }
 
 /// What a deck's pads do, on a controller whose pads don't change what
@@ -218,6 +255,13 @@ pub const PAD_ROLL_BEATS: [[u8; 4]; 2] = [[1, 2, 3, 4], [0, 5, 6, 7]];
 /// The jumps a pad makes in [`PadMode::BeatJump`]: between the two
 /// pages, back and forward by 1, 2, 4 and 8.
 pub const PAD_JUMP_BEATS: [[i8; 4]; 2] = [[-4, -1, 1, 4], [-8, -2, 2, 8]];
+/// Which page of four pad `i` (0-based) of a deck's mode pads is on, and
+/// which of that page's it is, with the deck's pads on page `page`: on a
+/// controller with eight of them, pads 5–8 are always the second page's.
+pub fn pad_on_page(i: usize, page: u8) -> (usize, usize) {
+    if i >= 4 { (1, i - 4) } else { (usize::from(page.min(1)), i) }
+}
+
 /// How quickly a pad mode button pressed twice turns its mode's page of
 /// pads, in seconds.
 pub const DOUBLE_PRESS_SECS: f64 = 0.4;
@@ -236,6 +280,7 @@ impl DeckControl {
                 | PitchFine
                 | Tempo
                 | TempoFine
+                | TempoStep
                 | Jog
                 | JogSearch
                 | Browse
@@ -249,7 +294,7 @@ impl DeckControl {
     /// it is.
     pub fn is_relative(self) -> bool {
         use DeckControl::*;
-        matches!(self, LoopSize | Jog | JogSearch | Browse | BrowseShift | BrowseOrOpen | OtherBrowse)
+        matches!(self, LoopSize | TempoStep | Jog | JogSearch | Browse | BrowseShift | BrowseOrOpen | OtherBrowse)
     }
 }
 
@@ -285,16 +330,37 @@ pub struct Light {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeckLight {
     Play,
+    /// [`DeckLight::Cue`] on a pad lighting in colour, flashing instead on
+    /// the beats of the deck this one's beatmatched against while the
+    /// beatmatch guide's showing (see [`DeckLight::SyncGuide`]), beside a
+    /// [`DeckLight::PlayBeat`] flashing this deck's. Its light's `on` and
+    /// `off` aren't used.
+    CueBeat,
+    /// [`DeckLight::Play`] on a pad lighting in colour, flashing on each
+    /// beat while playing (as [`DeckLight::Beat`] does) to show the tempo.
+    /// Its light's `on` and `off` aren't used.
+    PlayBeat,
     Cue,
     Sync,
     SyncMaster,
     /// Steady while synced, blinking while master: one light for both,
     /// on a controller without a master light.
     SyncOrMaster,
+    /// [`DeckLight::SyncOrMaster`] on a pad lighting in colour, showing
+    /// the beatmatch guide while the deck isn't synced or master (see
+    /// [`DeckLight::SpeedUp`]): red while it should speed up, cyan while
+    /// it should slow down, green once the tempos match, blinking while
+    /// the beats are apart. Its light's `on` and `off` aren't used.
+    SyncGuide,
     Slip,
     Quantize,
     /// A loop is playing.
     Loop,
+    /// A loop is playing: steady, or blinking while its start is being
+    /// adjusted (see [`DeckControl::LoopIn`]).
+    LoopIn,
+    /// The same for its end ([`DeckControl::LoopOut`]).
+    LoopOut,
     /// Memory point n (0-based) exists.
     Memory(u8),
     /// A loop roll of [`ROLL_BEATS`]`[n]` beats is held.
@@ -313,10 +379,19 @@ pub enum DeckLight {
     PhaseBehind,
     /// …or ahead.
     PhaseAhead,
+    /// odj-mixer has the deck on the headphones (see
+    /// `crate::control::cued_role`), on a controller whose headphone cue
+    /// button the deck lights rather than odj-mixer.
+    HeadphoneCue,
     /// A light following the beat: flashing at the start of each beat
     /// while playing, for longer on the bar's first; while paused, lit
     /// while on the bar's first beat.
     Beat,
+    /// Pad n (0-based, see [`DeckControl::Pad`]) on a controller whose
+    /// pads light in colour: what it shows is the deck's pad mode's, in
+    /// the mode's colour (see [`mode_pad_colour`]). Its light's `on` and
+    /// `off` aren't used.
+    ModePad(u8),
 }
 
 /// A level meter on a controller.
@@ -340,6 +415,14 @@ enum Profile {
     /// columns of controls, 1–4 for deck 1 and 5–8 for deck 2, all on
     /// channel 1. It has to be told it's online first (see [`hello`]).
     ZeroSlMk2,
+    /// M-VAVE SMC-PAD: 16 pads, eight knobs in two banks and five
+    /// transport buttons, read in the fixed layout `crate::smc_pad` turns
+    /// whatever its preset sends into. On Pad Bank's bank A its pads
+    /// control one deck at a time (`crate::smc_hold`), on bank B
+    /// odj-sampler; Play, Stop and Rec are global. Its knobs are
+    /// a column for each of two decks: 1 and 2, or 3 and 4 while one of
+    /// those holds the pads.
+    SmcPad,
 }
 
 fn profile(name: &str) -> Option<Profile> {
@@ -347,6 +430,8 @@ fn profile(name: &str) -> Option<Profile> {
         Some(Profile::Inpulse500)
     } else if name.contains("ZeRO MkII MIDI 2") {
         Some(Profile::ZeroSlMk2)
+    } else if name.contains(crate::smc_pad::PORT) {
+        Some(Profile::SmcPad)
     } else {
         None
     }
@@ -365,6 +450,7 @@ pub fn hello(name: &str) -> Option<(&'static [u8], &'static [u8])> {
     match profile(name)? {
         Profile::Inpulse500 => None,
         Profile::ZeroSlMk2 => Some((&ZERO_ONLINE, &ZERO_OFFLINE)),
+        Profile::SmcPad => None,
     }
 }
 
@@ -506,6 +592,7 @@ pub fn companion_port(name: &str) -> Option<String> {
     match profile(name)? {
         Profile::Inpulse500 => None,
         Profile::ZeroSlMk2 => Some(name.replace("ZeRO MkII MIDI 2", "ZeRO MkII MIDI 1")),
+        Profile::SmcPad => None,
     }
 }
 
@@ -514,6 +601,14 @@ pub fn companion_port(name: &str) -> Option<String> {
 /// (1 up, 127 down), which is what odj expects.
 pub fn sign_bit_encoders(name: &str) -> bool {
     profile(name) == Some(Profile::ZeroSlMk2)
+}
+
+/// Whether controller `name`'s encoders send one message a click, a
+/// step at a time however fast they turn (an SMC-PAD's knobs, made so:
+/// `crate::smc_pad`), so a fast turn shows only as clicks coming
+/// quickly.
+pub fn click_encoders(name: &str) -> bool {
+    profile(name) == Some(Profile::SmcPad)
 }
 
 /// A sign-and-size encoder value (see [`sign_bit_encoders`]) as two's
@@ -557,6 +652,100 @@ mod zero {
     /// Deck `deck`'s first column, 0-based.
     pub fn column(deck: u8) -> u8 {
         (deck - 1) * 4
+    }
+}
+
+/// Where the SMC-PAD's controls are, in `crate::smc_pad`'s layout.
+mod smc {
+    use crate::smc_pad::{BUTTON_CC, KNOB_CC, PAD_NOTE};
+
+    /// The note of the pad in `row` (0 the bottom one) and `column` (0
+    /// the left one). The pads are numbered from the bottom left, row by
+    /// row.
+    pub fn pad(row: u8, column: u8) -> u8 {
+        PAD_NOTE + row * 4 + column
+    }
+
+    /// odj-sampler's pad `i` (0–15): its screen's order, rows from the
+    /// top, so pad 1 is the top left one.
+    pub fn sampler_pad(i: u8) -> u8 {
+        pad(3 - i / 4, i % 4)
+    }
+
+    /// The headphone cue pad: the second row's last.
+    pub const HEADPHONE_CUE: u8 = PAD_NOTE + 7;
+
+    /// Pad `i` (0–3) of those the pad mode decides: the third row, left
+    /// to right (and 4–7 the second's, which the Zero's pages are on).
+    pub fn mode_pad(i: u8) -> u8 {
+        pad(2 - i / 4, i % 4)
+    }
+
+    /// The CC of the knob in `row` (0–3, 0 the top one) and `column` (0
+    /// the left one) in bank `bank` (0 A, 1 B). The knobs are two
+    /// columns, numbered row by row from the bottom left (knob 7 is the
+    /// top left one).
+    pub fn knob(bank: u8, row: u8, column: u8) -> u8 {
+        KNOB_CC + bank * 8 + (3 - row) * 2 + column
+    }
+
+    /// Deck `deck`'s column of knobs: odd decks the left one, even
+    /// decks the right one (which pair's they are goes by who holds the
+    /// pads: `crate::smc_hold::knob_decks`).
+    pub fn column(deck: u8) -> Option<u8> {
+        (1..=crate::link::MAX_DECKS).contains(&deck).then(|| (deck - 1) % 2)
+    }
+
+    /// The knobs' rows, top first: bank A's (odj-mixer's) and bank B's
+    /// (the volume odj-mixer's, the rest the deck's).
+    pub const HIGH: u8 = 0;
+    pub const MID: u8 = 1;
+    pub const LOW: u8 = 2;
+    pub const FILTER: u8 = 3;
+    pub const VOLUME: u8 = 0;
+    pub const SEEK: u8 = 1;
+    pub const TEMPO: u8 = 2;
+    pub const LOOP_SIZE: u8 = 3;
+
+    /// The transport buttons after `<` and `>` (which are
+    /// `crate::smc_hold`'s).
+    pub const PLAY: u8 = BUTTON_CC + 2;
+    pub const STOP: u8 = BUTTON_CC + 3;
+    pub const RECORD: u8 = BUTTON_CC + 4;
+}
+
+/// The base colour (see `crate::smc_pad::colour`) of a pad mode's pads.
+pub fn mode_pad_colour(mode: PadMode) -> u8 {
+    use crate::smc_pad::colour::*;
+    match mode {
+        PadMode::HotCue => BLUE,
+        PadMode::AutoLoop => GREEN,
+        PadMode::Roll => ORANGE,
+        PadMode::BeatJump => PURPLE,
+        PadMode::Sampler => CYAN,
+    }
+}
+
+/// Whether `name`'s knobs are two decks' at a time, the pair holding
+/// its pads is in (`crate::smc_hold::knob_decks`): of its
+/// [`mixer_knobs`], only those decks' are live.
+pub fn follows_holder(name: &str) -> bool {
+    profile(name) == Some(Profile::SmcPad)
+}
+
+/// Whether `name`'s pad mode buttons put the pads in
+/// [`PadMode::Sampler`] when [`SAMPLER_MODE_PAIR`] is pressed together.
+/// Not on the SMC-PAD: its pads are odj-sampler's on Pad Bank's bank B.
+pub fn sampler_mode_pair(name: &str) -> bool {
+    profile(name) != Some(Profile::SmcPad)
+}
+
+/// What a light that's dark is sent as on `name`: 0, but on the SMC-PAD
+/// (where 0 is the pad's own colour) unlit.
+pub fn dark(name: &str) -> u8 {
+    match profile(name) {
+        Some(Profile::SmcPad) => crate::smc_pad::colour::OFF,
+        _ => 0,
     }
 }
 
@@ -605,17 +794,33 @@ pub fn mixer_knobs(name: &str) -> Vec<(u8, MixerControl, MidiKey)> {
                 ]
             })
             .collect(),
+        // A column per deck (odd decks the left one): bank A top down
+        // High, Mid, Low and Filter, bank B's top knob Volume. Two decks'
+        // at a time, by who holds the pads: see [`follows_holder`].
+        Some(Profile::SmcPad) => (1..=crate::link::MAX_DECKS)
+            .flat_map(|deck| {
+                use smc::*;
+                let column = column(deck).unwrap_or(0);
+                [(MixerControl::High, 0, HIGH), (MixerControl::Mid, 0, MID), (MixerControl::Low, 0, LOW)]
+                    .into_iter()
+                    .chain([(MixerControl::Filter, 0, FILTER), (MixerControl::Volume, 1, VOLUME)])
+                    .map(move |(control, bank, row)| (deck, control, MidiKey::from_message(0xB0, knob(bank, row, column))))
+            })
+            .collect(),
         None => Vec::new(),
     }
 }
 
-/// `name`'s knobs that are endless encoders sending steps (sign and size,
-/// see [`sign_bit_encoders`]) rather than where they are.
+/// `name`'s knobs that are endless encoders sending steps rather than
+/// where they are (sign and size where [`sign_bit_encoders`], two's
+/// complement otherwise). On the SMC-PAD, all of them: `crate::smc_pad`
+/// makes them relative.
 pub fn relative_knobs(name: &str) -> Vec<MidiKey> {
     match profile(name) {
         Some(Profile::ZeroSlMk2) => {
             [1, 2].into_iter().map(|deck| MidiKey::from_message(0xB0, zero::ENCODERS + zero::column(deck) + 2)).collect()
         }
+        Some(Profile::SmcPad) => (0..16).map(|n| MidiKey::from_message(0xB0, crate::smc_pad::KNOB_CC + n)).collect(),
         _ => Vec::new(),
     }
 }
@@ -627,6 +832,7 @@ pub fn crossfader(name: &str) -> Option<MidiKey> {
         Profile::Inpulse500 => Some(MidiKey::from_message(0xB0, 0)),
         // On its template port (see [`companion_port`]).
         Profile::ZeroSlMk2 => Some(MidiKey::from_message(0xB0, zero::CROSSFADER)),
+        Profile::SmcPad => None,
     }
 }
 
@@ -771,6 +977,46 @@ pub fn deck_controls(name: &str, deck: u8) -> Vec<(MessageKind, MidiKey, DeckCon
             }
             controls
         }
+        // While the deck holds the pads (`crate::smc_hold`): the bottom
+        // row Cue, Play, Sync and loop on/off, the second Loop In, Loop
+        // Out and Slip (its fourth, headphone cue, is odj-mixer's: see
+        // `cue_buttons`), the third the pad mode's, a page at a time, the
+        // top row the pad modes; Play and Stop. While it or the
+        // other deck of its pair does (decks 1 and 2, 3 and 4): a column
+        // of knobs, odd decks the left one, bank B's lower three its seek,
+        // tempo and loop size (the rest odj-mixer's).
+        Some(Profile::SmcPad) if (1..=crate::link::MAX_DECKS).contains(&deck) => {
+            use DeckControl::*;
+            use MessageKind::*;
+            let pad = |n, control| (Note, MidiKey::from_message(crate::smc_pad::PAD_STATUS, n), control);
+            let cc = |n, control| (Cc, MidiKey::from_message(0xB0, n), control);
+            let mut controls = vec![
+                pad(smc::pad(0, 0), Cue),
+                pad(smc::pad(0, 1), PlayOrStart),
+                pad(smc::pad(0, 2), SyncOrMaster),
+                pad(smc::pad(0, 3), LoopToggle),
+                pad(smc::pad(3, 0), PadMode(self::PadMode::HotCue)),
+                pad(smc::pad(3, 1), PadMode(self::PadMode::AutoLoop)),
+                pad(smc::pad(3, 2), PadMode(self::PadMode::Roll)),
+                pad(smc::pad(3, 3), PadMode(self::PadMode::BeatJump)),
+                cc(smc::PLAY, PlayPauseAll),
+                cc(smc::STOP, Stop),
+            ];
+            for i in 0..4 {
+                controls.push(pad(smc::mode_pad(i), Pad(i)));
+            }
+            controls.extend([
+                pad(smc::pad(1, 0), LoopIn),
+                pad(smc::pad(1, 1), LoopOut),
+                pad(smc::pad(1, 2), SlipOrQuantize),
+            ]);
+            if let Some(column) = smc::column(deck) {
+                for (row, control) in [(smc::SEEK, Jog), (smc::TEMPO, TempoStep), (smc::LOOP_SIZE, LoopSize)] {
+                    controls.push(cc(smc::knob(1, row, column), control));
+                }
+            }
+            controls
+        }
         _ => Vec::new(),
     }
 }
@@ -847,6 +1093,33 @@ pub fn deck_lights(name: &str, deck: u8) -> Vec<(DeckLight, Light)> {
                 (Beat, button(zero::ROW_LEDS_RIGHT[usize::from(deck - 1)])),
             ]
         }
+        // Pads in colour (see `crate::smc_pad::colour`), dim while what
+        // they show is off.
+        Some(Profile::SmcPad) if (1..=crate::link::MAX_DECKS).contains(&deck) => {
+            use crate::smc_pad::colour::*;
+            use DeckLight::*;
+            let pad = |number, c| Light { status: crate::smc_pad::PAD_STATUS, number, on: bright(c), off: dim(c) };
+            let mut lights = vec![
+                (CueBeat, pad(smc::pad(0, 0), ORANGE)),
+                (PlayBeat, pad(smc::pad(0, 1), GREEN)),
+                (SyncGuide, pad(smc::pad(0, 2), BLUE)),
+                (Loop, pad(smc::pad(0, 3), YELLOW)),
+            ];
+            let modes = [self::PadMode::HotCue, self::PadMode::AutoLoop, self::PadMode::Roll, self::PadMode::BeatJump];
+            for (column, mode) in (0..).zip(modes) {
+                lights.push((PadMode(mode), pad(smc::pad(3, column), mode_pad_colour(mode))));
+            }
+            for i in 0..4 {
+                lights.push((ModePad(i), pad(smc::mode_pad(i), WHITE)));
+            }
+            lights.extend([
+                (LoopIn, pad(smc::pad(1, 0), YELLOW)),
+                (LoopOut, pad(smc::pad(1, 1), YELLOW)),
+                (Slip, pad(smc::pad(1, 2), RED)),
+                (HeadphoneCue, pad(smc::HEADPHONE_CUE, WHITE)),
+            ]);
+            lights
+        }
         _ => Vec::new(),
     }
 }
@@ -878,6 +1151,7 @@ pub fn audio_output(name: &str) -> Option<(&'static str, Route)> {
         // 500 Analog Surround 4.0" through PipeWire.
         Profile::Inpulse500 => Some(("DJControl Inpulse 500", Route::Stereo(0, 1))),
         Profile::ZeroSlMk2 => None,
+        Profile::SmcPad => None,
     }
 }
 
@@ -903,6 +1177,11 @@ pub fn cue_buttons(name: &str) -> Vec<(u8, MessageKind, MidiKey)> {
             .into_iter()
             .map(|deck| (deck, MessageKind::Cc, MidiKey::from_message(0xB0, zero::BUTTONS_B + zero::column(deck) + 3)))
             .collect(),
+        // The second row's last pad, for whichever deck holds the pads
+        // (`crate::smc_hold`): each deck's, the one holding it hearing it.
+        Some(Profile::SmcPad) => (1..=crate::link::MAX_DECKS)
+            .map(|deck| (deck, MessageKind::Note, MidiKey::from_message(crate::smc_pad::PAD_STATUS, smc::HEADPHONE_CUE)))
+            .collect(),
         None => Vec::new(),
     }
 }
@@ -915,6 +1194,7 @@ pub fn page_buttons(name: &str) -> Option<(MidiKey, MidiKey)> {
         Profile::Inpulse500 => None,
         // Page up and page down, by Ableton's script.
         Profile::ZeroSlMk2 => Some((MidiKey::from_message(0xB0, 88), MidiKey::from_message(0xB0, 89))),
+        Profile::SmcPad => None,
     }
 }
 
@@ -924,6 +1204,7 @@ pub fn record_light(name: &str) -> Option<Light> {
     match profile(name)? {
         Profile::Inpulse500 => None,
         Profile::ZeroSlMk2 => Some(Light { status: 0xB0, number: zero::RECORD, on: 1, off: 0 }),
+        Profile::SmcPad => None,
     }
 }
 
@@ -933,6 +1214,7 @@ pub fn record_button(name: &str) -> Option<MidiKey> {
     match profile(name)? {
         Profile::Inpulse500 => None,
         Profile::ZeroSlMk2 => Some(MidiKey::from_message(0xB0, zero::RECORD)),
+        Profile::SmcPad => Some(MidiKey::from_message(0xB0, smc::RECORD)),
     }
 }
 
@@ -947,7 +1229,7 @@ pub fn cue_lights(name: &str) -> Vec<(u8, Light)> {
             .into_iter()
             .map(|deck| (deck, Light { status: 0xB0, number: zero::BUTTONS_B + zero::column(deck) + 3, on: 1, off: 0 }))
             .collect(),
-        None => Vec::new(),
+        Some(Profile::SmcPad) | None => Vec::new(),
     }
 }
 
@@ -959,6 +1241,7 @@ pub fn is_controller_card(card_name: &str) -> bool {
     [Profile::Inpulse500].into_iter().any(|p| match p {
         Profile::Inpulse500 => card_name.contains("DJControl Inpulse 500"),
         Profile::ZeroSlMk2 => false,
+        Profile::SmcPad => false,
     })
 }
 
@@ -980,6 +1263,12 @@ pub fn deck_pads(name: &str, deck: u8) -> Option<PadNotes> {
             Some(std::array::from_fn(|pad| (pad < 4).then(|| MidiKey::from_message(0x90, first + pad as u8))))
         }
         Profile::ZeroSlMk2 => None,
+        // The four its pad mode decides, a page at a time: pad n is
+        // memory n in Hot Cue mode, n+4 on the second page.
+        Profile::SmcPad if (1..=crate::link::MAX_DECKS).contains(&deck) => Some(std::array::from_fn(|pad| {
+            (pad < 4).then(|| MidiKey::from_message(crate::smc_pad::PAD_STATUS, smc::mode_pad(pad as u8)))
+        })),
+        Profile::SmcPad => None,
     }
 }
 
@@ -989,6 +1278,7 @@ pub fn sampler_volume(name: &str) -> Option<MidiKey> {
     match profile(name)? {
         Profile::ZeroSlMk2 => Some(MidiKey::from_message(0xB0, zero::FADERS + 3)),
         Profile::Inpulse500 => None,
+        Profile::SmcPad => None,
     }
 }
 
@@ -999,6 +1289,7 @@ pub fn master_volume(name: &str) -> Option<MidiKey> {
     match profile(name)? {
         Profile::ZeroSlMk2 => Some(MidiKey::from_message(0xB0, zero::FADERS + 7)),
         Profile::Inpulse500 => None,
+        Profile::SmcPad => None,
     }
 }
 
@@ -1018,6 +1309,10 @@ pub fn sampler_pads(name: &str) -> Option<PadNotes> {
         Profile::ZeroSlMk2 => {
             Some(std::array::from_fn(|pad| (pad < 8).then(|| MidiKey::from_message(0x90, zero::PADS + pad as u8))))
         }
+        // All 16, on bank B, as odj-sampler's screen has them.
+        Profile::SmcPad => {
+            Some(std::array::from_fn(|pad| Some(MidiKey::from_message(crate::smc_pad::PAD_STATUS, smc::sampler_pad(pad as u8)))))
+        }
     }
 }
 
@@ -1033,6 +1328,15 @@ pub fn sampler_lights(name: &str) -> Vec<(usize, Light)> {
                 (pad, Light { status: 0x96 + (pad / 8) as u8, number: 48 + (pad % 8) as u8, on, off })
             })
             .collect(),
+        // Cyan, the one colour bank A (a deck's) has no use for.
+        Some(Profile::SmcPad) => {
+            use crate::smc_pad::colour::*;
+            (0..16)
+                .map(|pad: usize| {
+                    (pad, Light { status: crate::smc_pad::PAD_STATUS, number: smc::sampler_pad(pad as u8), on: bright(CYAN), off: dim(CYAN) })
+                })
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -1042,6 +1346,80 @@ mod tests {
     use super::*;
 
     const INPULSE: &str = "DJControl Inpulse 500:DJControl Inpulse 500 MIDI 1";
+
+    const SMC: &str = "SINCO:SINCO SMC-PAD-Master";
+
+    #[test]
+    fn the_smc_pad_is_one_decks_on_bank_a() {
+        use crate::smc_pad::PAD_STATUS;
+        let pad = |n: u8| MidiKey::from_message(PAD_STATUS, 36 + n);
+        let cc = |n: u8| MidiKey::from_message(0xB0, n);
+        let find = |deck, control| {
+            deck_controls(SMC, deck).into_iter().filter(|&(_, _, c)| c == control).map(|(_, key, _)| key).collect::<Vec<_>>()
+        };
+        // Pads numbered from the bottom left: 1–4 the bottom row.
+        assert_eq!(find(1, DeckControl::Cue), [pad(0)], "pad 1");
+        assert_eq!(find(3, DeckControl::Cue), [pad(0)], "any deck's the same");
+        assert_eq!(find(1, DeckControl::PlayOrStart), [pad(1)], "pad 2");
+        assert_eq!(find(2, DeckControl::SyncOrMaster), [pad(2)], "pad 3");
+        assert_eq!(find(2, DeckControl::LoopToggle), [pad(3)], "pad 4");
+        assert_eq!(find(1, DeckControl::Pad(0)), [pad(8)], "pad 9, the third row's left one");
+        assert_eq!(find(1, DeckControl::Pad(3)), [pad(11)], "pad 12");
+        assert!(find(1, DeckControl::Pad(4)).is_empty(), "the second row isn't the pad mode's: a page at a time");
+        assert_eq!(find(1, DeckControl::LoopIn), [pad(4)], "pad 5");
+        assert_eq!(find(2, DeckControl::LoopOut), [pad(5)], "pad 6");
+        assert_eq!(find(3, DeckControl::SlipOrQuantize), [pad(6)], "pad 7");
+        let cues = cue_buttons(SMC);
+        assert_eq!(cues.len(), usize::from(crate::link::MAX_DECKS), "pad 8: whichever deck holds the pads");
+        assert!(cues.iter().all(|&(_, kind, key)| kind == MessageKind::Note && key == pad(7)));
+        assert_eq!(find(1, DeckControl::PadMode(PadMode::HotCue)), [pad(12)], "pad 13, top left");
+        assert_eq!(find(1, DeckControl::PadMode(PadMode::BeatJump)), [pad(15)], "pad 16");
+        // Knobs in two columns, numbered row by row from the bottom left;
+        // bank B: knobs 9–16. A column per deck, bank B's lower three the deck's.
+        assert_eq!(find(1, DeckControl::Jog), [cc(42)], "bank B's knob 5, left: bends, searches turned fast");
+        assert!(click_encoders(SMC) && !click_encoders(INPULSE) && !sign_bit_encoders(SMC));
+        assert_eq!(find(2, DeckControl::TempoStep), [cc(41)], "bank B's knob 4, right");
+        assert_eq!(find(2, DeckControl::LoopSize), [cc(39)], "bank B's knob 2, bottom right");
+        assert_eq!(find(3, DeckControl::TempoStep), [cc(40)], "deck 3: deck 1's column, while it's 3 and 4's");
+        assert_eq!(relative_knobs(SMC).len(), 16, "every knob, both banks: made relative");
+        assert!(DeckControl::TempoStep.is_relative() && !DeckControl::TempoStep.is_button());
+        assert!(find(1, DeckControl::NextPadMode).is_empty(), "< and > move the pads between apps");
+        assert_eq!(record_button(SMC), Some(cc(24)));
+        let knobs = mixer_knobs(SMC);
+        assert!(knobs.contains(&(1, MixerControl::High, cc(36))), "knob 7, top left");
+        assert!(knobs.contains(&(1, MixerControl::Mid, cc(34))), "knob 5");
+        assert!(knobs.contains(&(1, MixerControl::Low, cc(32))), "knob 3");
+        assert!(knobs.contains(&(1, MixerControl::Filter, cc(30))), "knob 1, bottom left");
+        assert!(knobs.contains(&(2, MixerControl::High, cc(37))), "knob 8, top right");
+        assert!(knobs.contains(&(2, MixerControl::Filter, cc(31))), "knob 2, bottom right");
+        assert!(knobs.contains(&(1, MixerControl::Volume, cc(44))), "bank B's knob 7");
+        assert!(knobs.contains(&(2, MixerControl::Volume, cc(45))), "bank B's knob 8");
+        assert!(knobs.contains(&(4, MixerControl::High, cc(37))), "deck 4: deck 2's column");
+        assert_eq!(knobs.len(), 4 * 5);
+        assert!(follows_holder(SMC) && !follows_holder(INPULSE));
+        assert!(!sampler_mode_pair(SMC) && sampler_mode_pair(INPULSE), "the sampler's on bank B");
+        assert_eq!((sampler_volume(SMC), master_volume(SMC)), (None, None), "no knob left for them");
+        assert_eq!(deck_pads(SMC, 2).unwrap()[..5], [Some(pad(8)), Some(pad(9)), Some(pad(10)), Some(pad(11)), None]);
+        let sampler = sampler_pads(SMC).unwrap();
+        // The sampler's pad 1 top left, as on its screen; the SMC's pad 1
+        // (note 36) bottom left.
+        assert_eq!(sampler[..4], [12, 13, 14, 15].map(|n| Some(pad(n))), "its top row the pad's top row");
+        assert_eq!(sampler[12..], [0, 1, 2, 3].map(|n| Some(pad(n))));
+        assert_eq!(sampler_pad_deck(SMC, 5), None, "always the sampler's on bank B");
+        let lights = sampler_lights(SMC);
+        assert_eq!(lights.len(), 16);
+        assert!(lights.iter().all(|&(i, light)| Some(MidiKey::from_message(light.status, light.number)) == sampler[i]));
+        let lights = deck_lights(SMC, 2);
+        assert!(lights.iter().any(|&(l, light)| l == DeckLight::ModePad(3) && light.number == 36 + 11));
+        assert!(!lights.iter().any(|&(l, _)| l == DeckLight::ModePad(4)));
+        assert!(lights.iter().any(|&(l, light)| l == DeckLight::Slip && light.number == 36 + 6));
+        assert!(lights.iter().any(|&(l, light)| l == DeckLight::HeadphoneCue && light.number == 36 + 7));
+        assert!(lights.iter().any(|&(l, light)| l == DeckLight::PadMode(PadMode::Roll) && light.number == 36 + 14));
+        assert_eq!(pad_on_page(5, 0), (1, 1), "pad 6 of 8: the second page's second");
+        assert_eq!(pad_on_page(2, 1), (1, 2), "pad 3 of 4, turned to the second page");
+        assert_eq!(dark(SMC), crate::smc_pad::colour::OFF);
+        assert_eq!(dark(INPULSE), 0);
+    }
 
     #[test]
     fn the_zeros_row_leds_follow_the_beat_and_the_master() {
@@ -1069,9 +1447,9 @@ mod tests {
 
     #[test]
     fn unknown_controllers_get_nothing() {
-        assert!(!is_known("SINCO:SINCO SMC-PAD-Master"));
-        assert!(mixer_knobs("SINCO:SINCO SMC-PAD-Master").is_empty());
-        assert_eq!(deck_pads("SINCO:SINCO SMC-PAD-Master", 1), None);
+        assert!(!is_known("nanoKONTROL2:nanoKONTROL2 MIDI 1"));
+        assert!(mixer_knobs("nanoKONTROL2:nanoKONTROL2 MIDI 1").is_empty());
+        assert_eq!(deck_pads("nanoKONTROL2:nanoKONTROL2 MIDI 1", 1), None);
     }
 
     #[test]
@@ -1086,7 +1464,7 @@ mod tests {
         assert!(knobs.contains(&(1, MixerControl::Filter, MidiKey { channel: Some(1), number: 1 })));
         assert!(knobs.contains(&(2, MixerControl::Trim, MidiKey { channel: Some(2), number: 5 })));
         assert_eq!(crossfader(INPULSE), Some(MidiKey { channel: Some(0), number: 0 }));
-        assert_eq!(crossfader("SINCO:SINCO SMC-PAD-Master"), None);
+        assert_eq!(crossfader("nanoKONTROL2:nanoKONTROL2 MIDI 1"), None);
     }
 
     #[test]
@@ -1263,7 +1641,7 @@ mod tests {
         assert_eq!(find(&two, DeckControl::Jog), [cc(2, 9), cc(2, 10)], "the jog's edge and its top");
         assert_eq!(find(&one, DeckControl::PitchFine), [cc(1, 40)]);
         assert!(deck_controls(INPULSE, 3).is_empty());
-        assert!(deck_controls("SINCO:SINCO SMC-PAD-Master", 1).is_empty());
+        assert!(deck_controls("nanoKONTROL2:nanoKONTROL2 MIDI 1", 1).is_empty());
     }
 
     #[test]
@@ -1276,7 +1654,7 @@ mod tests {
     #[test]
     fn inpulse_plays_on_its_own_master_out() {
         assert_eq!(audio_output(INPULSE), Some(("DJControl Inpulse 500", Route::Stereo(0, 1))));
-        assert_eq!(audio_output("SINCO:SINCO SMC-PAD-Master"), None);
+        assert_eq!(audio_output("nanoKONTROL2:nanoKONTROL2 MIDI 1"), None);
     }
 
     #[test]
@@ -1291,7 +1669,7 @@ mod tests {
             ]
         );
         assert_eq!(cue_lights(INPULSE)[1], (2, Light { status: 0x92, number: 0x0C, on: 0x7F, off: 0 }));
-        assert!(cue_buttons("SINCO:SINCO SMC-PAD-Master").is_empty());
+        assert!(cue_buttons("nanoKONTROL2:nanoKONTROL2 MIDI 1").is_empty());
     }
 
     #[test]

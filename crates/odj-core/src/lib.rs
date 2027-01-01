@@ -18,6 +18,8 @@ pub mod midi_out;
 pub mod midi_profiles;
 pub mod online;
 pub mod pad_midi;
+pub mod smc_hold;
+pub mod smc_pad;
 pub mod track;
 pub mod tui;
 pub mod wav;

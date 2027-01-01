@@ -26,7 +26,7 @@ const _: () = assert!(PADS == odj_core::pad_midi::PADS);
 /// device, nothing learned) when there is none yet.
 pub fn load() -> PadConfig {
     let settings = load_settings();
-    PadConfig { last: settings.sampler_midi_last, controllers: settings.sampler_midi_controllers }
+    PadConfig { last: settings.sampler_midi_last, controllers: settings.sampler_midi_controllers, cleared: settings.sampler_midi_cleared }
 }
 
 /// Saves this app's fields back into the shared settings file, leaving
@@ -35,6 +35,7 @@ pub fn save(config: &PadConfig) -> std::io::Result<()> {
     let mut settings = load_settings();
     settings.sampler_midi_last = config.last.clone();
     settings.sampler_midi_controllers = config.controllers.clone();
+    settings.sampler_midi_cleared = config.cleared.clone();
     save_settings(&settings)
 }
 
@@ -103,7 +104,14 @@ fn handler(sampler: Arc<Mutex<Sampler>>) -> PadHandler {
 /// controller with a Sampler pad mode (see
 /// `odj_core::midi_profiles::sampler_pads`) has its pads mapped already.
 pub fn pad_midi(sampler: Arc<Mutex<Sampler>>, config: PadConfig) -> PadMidi {
-    PadMidi::new(config, handler(sampler), Box::new(save)).with_built_in(Box::new(midi_profiles::sampler_pads))
+    // An SMC-PAD's Stop on bank B: every pad, as Space.
+    let stop = {
+        let sampler = sampler.clone();
+        Arc::new(move || sampler.lock().unwrap_or_else(|e| e.into_inner()).stop_all())
+    };
+    PadMidi::new(config, handler(sampler), Box::new(save))
+        .with_built_in(Box::new(midi_profiles::sampler_pads))
+        .with_stop(stop)
 }
 
 /// A DJ controller's lights on the pads it plays (see
@@ -113,6 +121,8 @@ pub struct PadLights {
     device: String,
     connection: u64,
     lights: Option<(Lights, Vec<(usize, Light)>)>,
+    /// What an empty pad's light is sent as.
+    dark: u8,
 }
 
 impl PadLights {
@@ -126,7 +136,7 @@ impl PadLights {
         *current = device.map(|device| {
             let map = midi_profiles::sampler_lights(device);
             let lights = (!map.is_empty()).then(|| Lights::open(device)).flatten().map(|l| (l, map));
-            PadLights { device: device.to_string(), connection, lights }
+            PadLights { device: device.to_string(), connection, lights, dark: midi_profiles::dark(device) }
         });
     }
 
@@ -137,7 +147,7 @@ impl PadLights {
             if state.loaded {
                 lights.show(light, state.playing);
             } else {
-                lights.set(light.status, light.number, 0);
+                lights.set(light.status, light.number, self.dark);
             }
         }
     }

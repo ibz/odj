@@ -34,7 +34,8 @@ pub fn load(deck: u8) -> PadConfig {
     let controllers = settings.player_midi_deck_controllers.remove(&deck).unwrap_or_else(|| {
         settings.player_midi_controllers.into_iter().filter(|(name, _)| !midi_profiles::is_known(name)).collect()
     });
-    PadConfig { last: settings.player_midi_last.get(&deck).cloned(), controllers }
+    let cleared = settings.player_midi_deck_cleared.remove(&deck).unwrap_or_default();
+    PadConfig { last: settings.player_midi_last.get(&deck).cloned(), controllers, cleared }
 }
 
 /// Saves deck `deck`'s device and learned notes back, leaving every
@@ -46,6 +47,7 @@ pub fn save(deck: u8, config: &PadConfig) -> std::io::Result<()> {
         None => settings.player_midi_last.remove(&deck),
     };
     settings.player_midi_deck_controllers.insert(deck, config.controllers.clone());
+    settings.player_midi_deck_cleared.insert(deck, config.cleared.clone());
     save_settings(&settings)
 }
 
@@ -72,8 +74,10 @@ fn handler(deck: Arc<Mutex<Deck>>, news: Sender<PadNews>) -> PadHandler {
         if deck_now.pad_mode != PadMode::HotCue || deck_now.pad_delete {
             return;
         }
-        // On the second page of pads, pad n is memory n+4.
-        let pad = pad + 4 * usize::from(deck_now.pad_page);
+        // On the second page of pads, pad n is memory n+4 (and on a
+        // controller with eight, pads 5–8 are always that page's).
+        let (page, i) = midi_profiles::pad_on_page(pad, deck_now.pad_page);
+        let pad = i + 4 * page;
         drop(deck_now);
         let news_of = |deck: &mut Deck| {
             if pad < deck.memory_count() {

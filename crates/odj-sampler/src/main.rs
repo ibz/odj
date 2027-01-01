@@ -112,6 +112,7 @@ fn start(terminal: &mut DefaultTerminal, key_release: bool) -> Result<()> {
     // device that's plugged in), and Settings (`` ` ``) can switch to any
     // other present device — learning its pads on the spot — at any time.
     // The connection is kept alive by `App` for the rest of `start`.
+    odj_core::smc_hold::set_target(Some(odj_core::smc_hold::Target::Sampler));
     app.midi = midi::pad_midi(setup.sampler.clone(), midi::load());
     app.shared_pads = Some(odj_core::display::SamplerPads::new());
     app.midi.restore(true);

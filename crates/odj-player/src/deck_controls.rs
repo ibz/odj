@@ -211,6 +211,9 @@ fn captured(message: &[u8]) -> Option<LearnedControl> {
 /// port can't be opened.
 pub fn learn(terminal: &mut DefaultTerminal, port_id: &str, label: &str) -> Result<Option<LearnedControl>> {
     let Some(mut input) = midir::MidiInput::new("odj").ok() else { return Ok(None) };
+    // A controller whose messages are turned into its fixed layout first
+    // (see `odj_core::smc_pad`) is learned in that layout.
+    let translator = odj_core::midi::device_slot(port_id).and_then(|(name, _)| odj_core::smc_pad::translator(&name));
     input.ignore(midir::Ignore::ActiveSense | midir::Ignore::Time | midir::Ignore::Sysex);
     let Some(port) = input.find_port_by_id(port_id) else { return Ok(None) };
     let (tx, rx) = mpsc::channel();
@@ -218,9 +221,11 @@ pub fn learn(terminal: &mut DefaultTerminal, port_id: &str, label: &str) -> Resu
         &port,
         "odj-deck-learn",
         move |_stamp, message, &mut ()| {
-            if let Some(c) = captured(message) {
-                let _ = tx.send(c);
-            }
+            odj_core::smc_pad::each(&translator, message, |message| {
+                if let Some(c) = captured(message) {
+                    let _ = tx.send(c);
+                }
+            });
         },
         (),
     ) else {

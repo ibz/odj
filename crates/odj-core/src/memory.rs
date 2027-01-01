@@ -244,22 +244,30 @@ pub struct Settings {
     /// before channels were recorded. odj-sampler.
     #[serde(default)]
     pub sampler_midi_controllers: HashMap<String, HashMap<usize, MidiKey>>,
+    /// Per device with built-in sampler pads, the pads the user cleared
+    /// (see `odj_core::pad_midi::PadConfig::cleared`). odj-sampler.
+    #[serde(default)]
+    pub sampler_midi_cleared: HashMap<String, HashSet<usize>>,
     /// Every MIDI controller odj-mixer's ever learned knob mappings
     /// for, keyed by its stable name (see `odj_core::midi::stable_name`
     /// — not its connection-order port id, which can change across a
     /// replug) rather than its connection-order port id. Each
     /// controller keeps its own target→CC map (same shape the single
     /// shared one used to be), so switching controllers doesn't mix up
-    /// what's mapped on one with another. odj-mixer.
+    /// what's mapped on one with another. For a controller with a
+    /// built-in mapping (`odj_core::midi_profiles`), only what the user
+    /// changed on top of it: the built-in one itself is never saved.
+    /// odj-mixer.
     #[serde(default)]
     pub mixer_midi_controllers: HashMap<String, HashMap<String, MidiKey>>,
-    /// How much of a controller's built-in mixer mappings (see
-    /// `odj_core::midi_profiles::MIXER_PROFILE_VERSION`) odj-mixer has
-    /// already given it, by stable name: what's been given since is
-    /// then the user's to change or clear, and isn't given again. A
-    /// controller missing here is given everything, or just what's new
-    /// since version 1 if it already has mappings (from before this was
-    /// recorded). odj-mixer.
+    /// Per controller with a built-in mapping, by stable name, the
+    /// targets the user cleared its built-in knob from. odj-mixer.
+    #[serde(default)]
+    pub mixer_midi_cleared: HashMap<String, HashSet<String>>,
+    /// From before built-in mappings were left unsaved: how much of a
+    /// controller's built-in mapping odj-mixer had saved into
+    /// `mixer_midi_controllers`. Only read to take those saved copies
+    /// out again, then emptied. odj-mixer.
     #[serde(default)]
     pub mixer_midi_profile_versions: HashMap<String, u32>,
     /// The controller odj-mixer used last, by the same stable name
@@ -284,6 +292,11 @@ pub struct Settings {
     /// same shape as `sampler_midi_controllers` within a deck. A pad calls
     /// the memory point with its own number. odj-player.
     pub player_midi_deck_controllers: HashMap<u8, HashMap<String, HashMap<usize, MidiKey>>>,
+    /// Per deck number, then per device with built-in pads, the pads the
+    /// user cleared (see `odj_core::pad_midi::PadConfig::cleared`).
+    /// odj-player.
+    #[serde(default)]
+    pub player_midi_deck_cleared: HashMap<u8, HashMap<String, HashSet<usize>>>,
     /// Each deck control learned on a controller (Play, Cue, the tempo
     /// fader, …), per deck number, then per device, then by the control's
     /// own id (see `odj_player::deck_controls`): what it sends. On top of
@@ -382,12 +395,15 @@ impl Default for Settings {
             kit: None,
             sampler_midi_last: None,
             sampler_midi_controllers: HashMap::new(),
+            sampler_midi_cleared: HashMap::new(),
             mixer_midi_controllers: HashMap::new(),
+            mixer_midi_cleared: HashMap::new(),
             mixer_midi_profile_versions: HashMap::new(),
             mixer_midi_last: None,
             player_midi_last: HashMap::new(),
             player_midi_controllers: HashMap::new(),
             player_midi_deck_controllers: HashMap::new(),
+            player_midi_deck_cleared: HashMap::new(),
             player_midi_deck_controls: HashMap::new(),
             mixer_active_inputs: HashSet::new(),
             mixer_output: None,
